@@ -7,6 +7,7 @@ from uuid import UUID
 
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import InterfaceError, OperationalError
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -17,6 +18,35 @@ from app.features.service import feature_store
 from app.models import EventInbox, Transaction
 
 logger = logging.getLogger("finguard.features.consumer")
+MAX_PROCESSING_ATTEMPTS = 5
+RETRY_BASE_SECONDS = 0.25
+
+
+class FeatureProcessingExhausted(RuntimeError):
+    """Transient feature processing failed; Kafka offset remains uncommitted."""
+
+
+def _is_transient_processing_error(error: Exception) -> bool:
+    if isinstance(
+        error, (OperationalError, InterfaceError, TimeoutError, ConnectionError, OSError)
+    ):
+        return True
+    try:
+        from redis import exceptions as redis_exceptions
+    except ImportError:
+        return False
+    transient_redis_errors = (
+        redis_exceptions.ConnectionError,
+        redis_exceptions.TimeoutError,
+        redis_exceptions.BusyLoadingError,
+        redis_exceptions.TryAgainError,
+    )
+    current: BaseException | None = error
+    while current is not None:
+        if isinstance(current, transient_redis_errors):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
 
 
 class FeatureProjectionConsumer:
@@ -109,16 +139,38 @@ def consume_one(consumer_client, session_factory, consumer: FeatureProjectionCon
         return False
     if message.error():
         raise RuntimeError("Kafka feature consumer polling failed")
-    while True:
+    for attempt in range(1, MAX_PROCESSING_ATTEMPTS + 1):
         try:
             consumer.process_message(session_factory, message.value())
-            break
+            consumer_client.commit(message=message, asynchronous=False)
+            return True
         except Exception as error:
-            # Retain this exact message and block later offsets until it succeeds.
-            logger.error("feature_event_processing_failed error_type=%s", type(error).__name__)
-            time.sleep(1)
-    consumer_client.commit(message=message, asynchronous=False)
-    return True
+            if not _is_transient_processing_error(error):
+                logger.error(
+                    "feature_event_permanent_failure "
+                    "event_partition=%s event_offset=%s error_type=%s",
+                    message.partition(),
+                    message.offset(),
+                    type(error).__name__,
+                )
+                raise
+            logger.warning(
+                "feature_event_transient_failure "
+                "attempt=%s max_attempts=%s partition=%s offset=%s error_type=%s",
+                attempt,
+                MAX_PROCESSING_ATTEMPTS,
+                message.partition(),
+                message.offset(),
+                type(error).__name__,
+            )
+            if attempt == MAX_PROCESSING_ATTEMPTS:
+                raise FeatureProcessingExhausted(
+                    "feature event processing exhausted at "
+                    f"partition={message.partition()} offset={message.offset()}; "
+                    "offset not committed"
+                ) from error
+            time.sleep(min(2.0, RETRY_BASE_SECONDS * (2 ** (attempt - 1))))
+    return False
 
 
 def run() -> None:

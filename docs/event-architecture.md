@@ -22,8 +22,10 @@ An ADMIN may request republication with a reason and an idempotency key. The req
 
 Replay requests are processed asynchronously by the dispatcher and retain request status and failure details. Publication acknowledgement followed by a worker crash can produce another publication, consistent with at-least-once delivery.
 
-## Configuration and verification status
+## Configuration, retry, and verification status
 
-The API starts without Kafka. Configure `FINGUARD_KAFKA_BOOTSTRAP_SERVERS`, `FINGUARD_KAFKA_CLIENT_ID`, and `FINGUARD_KAFKA_SECURITY_PROTOCOL` to run the Kafka publisher. The dispatcher command is `python -m app.events.dispatcher` with `backend` on the Python import path. The consumer adapter is designed to commit offsets only after `process_message` succeeds.
+The API starts without Kafka. Configure `FINGUARD_KAFKA_BOOTSTRAP_SERVERS`, `FINGUARD_KAFKA_CLIENT_ID`, `FINGUARD_KAFKA_SECURITY_PROTOCOL`, and `FINGUARD_KAFKA_TOPIC` to run the Kafka publisher. Local Apache Kafka setup, loopback-only networking, topic provisioning, and resource limits are documented in [Kafka setup](kafka-setup.md). The dispatcher command is `python -m app.events.dispatcher` with `backend` on the Python import path.
 
-Docker Desktop is available and hosts the local Redis OSS service used by the feature projection. No Kafka broker was provisioned. PostgreSQL tests exercise claim, lease, database state, and inbox behavior; FakePublisher tests exercise adapter flow only. **Live Kafka verification: NOT RUN.** The publisher requires the configured Confluent Kafka client and a separately provisioned broker to verify delivery.
+The feature worker retries recognized transient Redis, database-driver, and network failures at most five attempts with bounded exponential delay. It leaves the current Kafka offset uncommitted and raises a clear failure after exhaustion. Invalid envelopes and other permanent/unclassified errors fail immediately without committing the offset. The worker does not skip poison records; no durable DLQ or quarantine workflow exists yet, so operator remediation is needed before the consumer group can proceed.
+
+Live Kafka 4.4.0 broker verification was performed for Python producer acknowledgement, same-key partition ordering, outbox dispatch, the acknowledgement-before-database-update crash window, and audit inbox deduplication. These live checks are distinct from FakePublisher/unit tests. Delivery remains at least once, not exactly once. Kafka's loopback plaintext listener and one-replica topics are local prototype settings only.

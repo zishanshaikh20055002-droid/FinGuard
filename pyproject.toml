@@ -33,9 +33,11 @@ where = ["backend"]
 
 [tool.pytest.ini_options]
 testpaths = ["backend/tests"]
+addopts = ["-m", "not kafka_live"]
 markers = [
     "integration: requires an explicitly configured PostgreSQL test database",
     "redis_integration: requires an explicitly configured Redis server",
+    "kafka_live: opt-in integration tests requiring live Kafka, Redis, and PostgreSQL services",
 ]
 
 [tool.ruff]

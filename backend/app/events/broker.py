@@ -1,5 +1,6 @@
 """Publisher adapter; importing the API never requires a Kafka broker."""
 
+import time
 from typing import Protocol
 from uuid import UUID
 
@@ -58,8 +59,10 @@ class KafkaPublisher:
         self.producer.produce(
             self.topic, key=key.encode(), value=serialize_event(event), on_delivery=callback
         )
-        self.producer.poll(0)
-        if not delivered.wait(12):
+        deadline = time.monotonic() + 12
+        while not delivered.is_set() and time.monotonic() < deadline:
+            self.producer.poll(0.1)
+        if not delivered.is_set():
             raise TimeoutError("Kafka delivery acknowledgement timed out")
         if result[0]:
             raise result[0]
