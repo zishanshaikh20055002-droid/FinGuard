@@ -1,10 +1,11 @@
 # PostgreSQL 16 validation setup on Windows
 
-The local `postgresql-x64-16` Windows service is running PostgreSQL **16.15** on
-`127.0.0.1:5432`. Authenticated `psql` and `pg_isready` checks succeeded. The dedicated
-`finguard_test` and `finguard_migration_test` databases already exist and are owned by
+The 04T-HOST-CLOSE receipt verified the local `postgresql-x64-16` Windows service at
+PostgreSQL **16.16** on `127.0.0.1:5432`; verify the running service again before use.
+At that closeout, the dedicated `finguard_test` and `finguard_migration_test` databases existed and were owned by
 non-superuser roles `fg_test_owner` and `fg_migration_owner`. The restricted normal test role is
-`fg_test_runner`. Both databases are at Alembic revision `be2905957c4e`. Revision 0003 adds a
+`fg_test_runner`. Their current migration revisions must be checked separately; the repository
+head does not establish the revision installed in either database. Revision 0003 adds a
 transaction memo and ordered status audit without changing prior financial triggers. Credentials are kept in the local PostgreSQL
 passfile and are not stored in Git.
 
@@ -81,14 +82,21 @@ ALTER DEFAULT PRIVILEGES IN SCHEMA public
 
 Set `DATABASE_URL` through a local ignored `.env` file or a secure process environment to the
 `postgresql+psycopg://` URL for **fg_test_owner@finguard_test**. Do not display the URL. From the
-repository root:
+repository root (which contains `alembic.ini`), first identify and back up the target database,
+verify its owner and current revision, and quiesce application writers. Do not point these commands
+at the original financial database or a retained fixture schema. Run `heads` without database
+access to inspect the repository graph; `current` queries the selected database. Upgrade only after
+those checks, using the migration-owner role:
 
 ```powershell
+.\.venv\Scripts\python.exe -m alembic heads
+.\.venv\Scripts\python.exe -m alembic current
 .\.venv\Scripts\python.exe -m alembic upgrade head
 .\.venv\Scripts\python.exe -m alembic current
 ```
 
-Expect revision `be2905957c4e`. In `psql` connected to `finguard_test`, inspect:
+`current` must match the single `heads` result after the upgrade; do not infer this from the
+repository alone. In `psql` connected to the intended `finguard_test` database, inspect:
 
 ```sql
 SELECT version_num FROM alembic_version;

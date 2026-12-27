@@ -28,10 +28,14 @@ Idempotency keys are scoped to operation and authenticated customer. Same-key/sa
 | `GET /features/accounts/{account_id}` | Analyst/admin; currency-specific online features, optional `as_of_timestamp` query |
 | `GET /features/accounts/{account_id}/history?limit=100` | Analyst/admin; point-in-time feature rows reconstructed from posted outbox events and journal-backed transactions |
 | `GET /features/health` | Analyst/admin; Redis availability, projection freshness, counters, and rebuild state |
-| `POST /features/rebuild/{version}` | Admin; asynchronously rebuild an isolated non-active projection namespace |
+| `POST /features/rebuild/{version}` | Admin; unsupported for the fixed-v1 runtime; returns 409 `projection_rebuild_unavailable` |
 | `GET /features/rebuild/{version}` | Admin; inspect rebuild status/progress |
-| `POST /features/projections/{version}/activate` | Admin; compare candidate values against active projection (or PostgreSQL history after Redis loss), then explicitly activate on parity |
+| `POST /features/projections/{version}/activate` | Admin; unsupported for the fixed-v1 runtime; returns 409 `projection_activation_unavailable` |
 
 Event replay republishes the unchanged original event envelope. Repeating the same administrator/key/request returns the existing replay request; changing the event or reason with that key returns 409. Processing is asynchronous in the dispatcher. Consumer inbox deduplication means replay does not repeat effects for consumers that already processed the event; use a new consumer identity/version for historical reprocessing.
 
+The supported projection identity is fixed at `v1`. Rebuild and activation are unavailable; diagnostic comparisons do not authorize switching.
+
 Feature routes are internal and deny customer access. Redis is optional for API startup; feature retrieval reports unavailable/degraded state when it is not configured or reachable. Online event detail supports as-of timestamps within the latest seven days. Historical retrieval uses the PostgreSQL posted-event/outbox and posted-journal join. Feature values contain behavioral aggregates and do not expose model risk decisions.
+
+For online account features, `last_projection_update` is the account-specific projection update time. If that evidence is missing, `freshness` is `unknown` and both `last_projection_update` and `freshness_seconds` are null; a recent update for another account cannot make this account fresh. An existing account timestamp indicates an observed projection update, not complete event coverage. `/features/health` separately describes global projection activity.

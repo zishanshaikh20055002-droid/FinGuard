@@ -19,7 +19,7 @@ Reversal locks the original transaction and entry, then both wallets in UUID ord
 
 The application assumes PostgreSQL `READ COMMITTED` isolation. Account-row locks serialize balance checks for transfers between these wallet accounts. Deadlock or serialization errors roll back the whole request, including its idempotency claim; clients should retry the **same** key with bounded backoff. There is no automatic retry in the HTTP process yet. Journal triggers provide a final database integrity guard. Direct SQL writers bypassing the service could still violate the wallet overdraft policy.
 
-Outbox publication, reconciliation, model serving, graph analysis, and monitoring are future stages. Outbox consumers must tolerate replay and deduplicate by event ID. The current risk provider is deterministic development logic, not a trained model; production transaction intake is disabled until a production provider exists.
+Outbox dispatch is implemented by a separate worker, with consumers responsible for durable receipts and deduplication as described below. Delivery is at least once, not exactly once; keyset scan fairness does not prove global or chronological completeness. PostgreSQL remains the financial authority and Redis is a non-authoritative projection. Production transport and unattended recovery are not qualified. The current risk provider is deterministic development logic, not a trained model; production transaction intake is disabled until a production provider exists.
 
 ## Event delivery
 
@@ -36,3 +36,7 @@ The calculator uses the centralized versioned feature registry, UTC event time, 
 Rebuild requests and activation are ADMIN-only. A building namespace receives live events while historical events are keyset-replayed in deterministic event-time/ID order. Interrupted rebuilds can be restarted by requesting the same version; event dedup makes replay idempotent. Activation compares all retained account/currency feature vectors against the active version before atomically changing the active-version pointer. If Redis loss left the active namespace empty or stale, activation validates the candidate against committed PostgreSQL history instead. No Redis credentials, merchant IDs, device fingerprints, or IP addresses are stored in feature keys.
 
 The current transaction contract has no merchant, device, or IP signals. Redis is optional to financial transaction processing; an unavailable feature consumer retries the same Kafka message and holds its offset, leaving committed outbox rows available for recovery.
+
+## Offline fraud research
+
+The optional `app.ml` package provides a leakage-aware PaySim adapter, hourly point-in-time feature generator, chronological split utilities, optional CPU baselines, and schema-validated offline scoring. It is research-only: it is not imported by the transaction service and does not alter the provider, authorization, risk decision persistence, account locks, ledger, or idempotency. PaySim is synthetic, uses hourly steps and simulated monetary units; see [fraud ML methodology](fraud-ml.md). Dataset and artifact paths are ignored local data.

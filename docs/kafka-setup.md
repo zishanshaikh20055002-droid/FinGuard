@@ -2,12 +2,12 @@
 
 FinGuard's local event broker uses the official Apache Kafka JVM image `apache/kafka:4.4.0` in single-node KRaft combined broker/controller mode. Its host listener binds only to `127.0.0.1:9092`; the Python application uses that address. A named `kafka_data` volume preserves broker metadata and records across container restarts. This is a development setup, not a highly available cluster.
 
-Start only the Kafka service from the repository root. The Compose file requires PostgreSQL interpolation values even when that service is not selected, so supply inert values for this command if they are absent from `.env`:
+Start only the Kafka service from the repository root. The password shown below is a non-secret placeholder for this single-service Compose parse; do not reuse it as a database credential. The Compose file requires PostgreSQL interpolation values even when that service is not selected, so supply inert values for this command if they are absent from `.env`:
 
 ```powershell
 $env:POSTGRES_DB = 'compose_interpolation_only'
 $env:POSTGRES_USER = 'compose_interpolation_only'
-$env:POSTGRES_PASSWORD = 'compose_interpolation_only'
+$env:POSTGRES_PASSWORD = 'YOUR_POSTGRES_PASSWORD'
 docker compose -f infra/compose.yaml up -d kafka
 ```
 

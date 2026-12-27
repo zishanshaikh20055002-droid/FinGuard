@@ -50,3 +50,11 @@ Kafka is not required to start the API. PostgreSQL and FakePublisher tests do no
 | Feature reads are limited to ANALYST and ADMIN; customer feature reads and all customer projection mutation are denied. Missing/unavailable Redis returns degraded/unavailable status and does not block financial APIs. | Existing RBAC dependencies and feature API/consumer separation. | PostgreSQL API authorization and transaction tests; an unavailable Redis endpoint left the posted transaction unchanged and no feature inbox row was committed. |
 
 Available activity signals are transfer amount, currency, occurrence time, source account, and destination account. Merchant, device, and IP signals are not present. Live Redis verification is limited to the local single-container development service; it does not establish replicated failover, Redis Cluster behavior, or Kafka delivery.
+
+## Offline fraud model invariants
+
+- PaySim is synthetic benchmark data; no benchmark value implies real-bank performance.
+- Only transfer events enter the wallet-transfer model. Account identifiers are history keys, never model columns. Fraud target, preexisting rule flags, post-event balances, and other post-transaction values are forbidden model inputs.
+- PaySim's hourly timestamp is not expanded into fabricated seconds or minutes. All records sharing a step use history strictly before that step and are applied only after that step's features have been computed.
+- Chronological partitions are based on unique steps. Preprocessing fits on training only; validation selects the candidate model and threshold; the test set is evaluated only after selection.
+- Offline scoring validates the exact ordered feature schema and never participates in a live financial decision.
