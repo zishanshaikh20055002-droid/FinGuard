@@ -95,7 +95,15 @@ def login(session: Session, request: LoginRequest, settings: Settings) -> Sessio
         )
         if failures >= 10:
             throttled = True
-        user = session.scalar(select(User).where(User.email == request.email))
+        user = session.scalar(
+            select(User)
+            .where(User.email == request.email)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if user is None and not throttled:
+            # Pay one Argon2id cost for unknown and known addresses alike.
+            hash_password(request.password, settings)
         if (
             throttled
             or user is None
@@ -165,8 +173,22 @@ def refresh_session(
         )
         if existing is None:
             raise DomainError("invalid_refresh", "Invalid session", 401)
+        user_id = session.scalar(
+            select(AuthSession.user_id).where(AuthSession.id == existing.session_id)
+        )
+        if user_id is None:
+            raise DomainError("invalid_refresh", "Invalid session", 401)
+        session.scalar(
+            select(User)
+            .where(User.id == user_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
         auth_session = session.scalar(
-            select(AuthSession).where(AuthSession.id == existing.session_id).with_for_update()
+            select(AuthSession)
+            .where(AuthSession.id == existing.session_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
         now = datetime.now(UTC)
         if (

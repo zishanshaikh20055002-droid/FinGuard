@@ -2,9 +2,10 @@
 
 import argparse
 import getpass
+from datetime import UTC, datetime
 from uuid import uuid4
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.auth.schemas import Credentials
@@ -12,7 +13,7 @@ from app.auth.security import hash_password
 from app.auth.service import audit
 from app.core.config import get_settings
 from app.db.session import get_engine
-from app.models import User
+from app.models import AuthSession, RefreshToken, User
 
 
 def main() -> None:
@@ -39,8 +40,20 @@ def main() -> None:
             if not args.rotate_existing_password:
                 parser.error("Admin already exists; use --rotate-existing-password to rotate")
             existing.password_hash = hash_password(request.password, settings)
+            now = datetime.now(UTC)
+            session_ids = select(AuthSession.id).where(AuthSession.user_id == existing.id)
+            session.execute(
+                update(AuthSession)
+                .where(AuthSession.user_id == existing.id, AuthSession.revoked_at.is_(None))
+                .values(revoked_at=now)
+            )
+            session.execute(
+                update(RefreshToken)
+                .where(RefreshToken.session_id.in_(session_ids), RefreshToken.consumed_at.is_(None))
+                .values(consumed_at=now)
+            )
             audit(session, "admin.password_rotated", user_id=existing.id)
-            print("Administrator password rotated.")
+            success_message = "Administrator password rotated."
         else:
             user = User(
                 id=uuid4(),
@@ -52,7 +65,9 @@ def main() -> None:
             session.add(user)
             session.flush()
             audit(session, "admin.provisioned", user_id=user.id)
-            print("Administrator created.")
+            success_message = "Administrator created."
+
+    print(success_message)
 
 
 if __name__ == "__main__":

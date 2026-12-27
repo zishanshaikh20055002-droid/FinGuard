@@ -70,6 +70,11 @@ def decode_access_token(token: str, settings: Settings) -> tuple[UUID, UUID]:
             options={"require": ["sub", "sid", "jti", "iss", "aud", "iat", "exp"]},
             leeway=0,
         )
+        if any(not isinstance(claims[key], str) for key in ("sub", "sid", "jti")) or any(
+            type(claims[key]) is not int for key in ("iat", "exp")
+        ):
+            raise ValueError("invalid claim type")
+        UUID(claims["jti"])
         return UUID(claims["sub"]), UUID(claims["sid"])
-    except (jwt.PyJWTError, ValueError, KeyError, TypeError) as error:
+    except (jwt.PyJWTError, ValueError, KeyError, TypeError, OverflowError) as error:
         raise DomainError("invalid_token", "Authentication required", 401) from error
