@@ -45,11 +45,11 @@ def test_consumer_retries_transient_failure_then_commits(monkeypatch):
 
     monkeypatch.setattr(consumer_module.time, "sleep", lambda _seconds: None)
     projection = Mock()
-    projection.process_message.side_effect = [ConnectionError("temporary"), True]
+    projection.handle_message.side_effect = [ConnectionError("temporary"), True]
     client = _Client()
 
     assert consume_one(client, Mock(), projection)
-    assert projection.process_message.call_count == 2
+    assert projection.handle_message.call_count == 2
     assert client.commits == 1
 
 
@@ -58,13 +58,13 @@ def test_consumer_exhaustion_leaves_offset_uncommitted(monkeypatch):
 
     monkeypatch.setattr(consumer_module.time, "sleep", lambda _seconds: None)
     projection = Mock()
-    projection.process_message.side_effect = ConnectionError("unavailable")
+    projection.handle_message.side_effect = ConnectionError("unavailable")
     client = _Client()
 
     with pytest.raises(FeatureProcessingExhausted, match="offset not committed"):
         consume_one(client, Mock(), projection)
 
-    assert projection.process_message.call_count == MAX_PROCESSING_ATTEMPTS
+    assert projection.handle_message.call_count == MAX_PROCESSING_ATTEMPTS
     assert client.commits == 0
     assert client.poll_calls == 1
 
@@ -74,13 +74,13 @@ def test_consumer_does_not_retry_permanent_validation_failure(monkeypatch):
 
     monkeypatch.setattr(consumer_module.time, "sleep", lambda _seconds: None)
     projection = Mock()
-    projection.process_message.side_effect = ValueError("invalid event")
+    projection.handle_message.side_effect = ValueError("invalid event")
     client = _Client()
 
     with pytest.raises(ValueError, match="invalid event"):
         consume_one(client, Mock(), projection)
 
-    assert projection.process_message.call_count == 1
+    assert projection.handle_message.call_count == 1
     assert client.commits == 0
 
 
@@ -89,13 +89,13 @@ def test_consumer_does_not_retry_unclassified_error(monkeypatch):
 
     monkeypatch.setattr(consumer_module.time, "sleep", lambda _seconds: None)
     projection = Mock()
-    projection.process_message.side_effect = RuntimeError("unexpected bug")
+    projection.handle_message.side_effect = RuntimeError("unexpected bug")
     client = _Client()
 
     with pytest.raises(RuntimeError, match="unexpected bug"):
         consume_one(client, Mock(), projection)
 
-    assert projection.process_message.call_count == 1
+    assert projection.handle_message.call_count == 1
     assert client.commits == 0
 
 
@@ -120,11 +120,11 @@ def test_consumer_retries_transient_database_and_redis_errors(monkeypatch, kind)
         failure = RuntimeError("feature_store_update_failed")
         failure.__cause__ = RedisConnectionError("redis unavailable")
     projection = Mock()
-    projection.process_message.side_effect = [failure, True]
+    projection.handle_message.side_effect = [failure, True]
     client = _Client()
 
     assert consume_one(client, Mock(), projection)
-    assert projection.process_message.call_count == 2
+    assert projection.handle_message.call_count == 2
     assert client.commits == 1
 
 
@@ -141,7 +141,7 @@ def test_retry_backoff_is_bounded(monkeypatch):
     delays = []
     monkeypatch.setattr(consumer_module.time, "sleep", delays.append)
     projection = Mock()
-    projection.process_message.side_effect = ConnectionError("unavailable")
+    projection.handle_message.side_effect = ConnectionError("unavailable")
 
     with pytest.raises(FeatureProcessingExhausted):
         consume_one(_Client(), Mock(), projection)

@@ -18,7 +18,6 @@ from app.events.contracts import EventEnvelope, serialize_event
 from app.features.consumer import FeatureProjectionConsumer
 from app.features.fake_store import FakeFeatureStore
 from app.features.historical import (
-    compare_projection_to_database,
     historical_account_features,
     rebuild_projection,
 )
@@ -28,6 +27,17 @@ from app.main import app
 from app.models import Account, EventInbox, JournalEntry, JournalLine, OutboxEvent, Transaction
 
 pytestmark = pytest.mark.integration
+
+
+@pytest.fixture(autouse=True)
+def require_verified_redis_fixture(request):
+    if request.node.get_closest_marker("redis_integration"):
+        from backend.tests.integration.service_safety import require_external_isolation
+
+        try:
+            require_external_isolation()
+        except RuntimeError:
+            pytest.skip("Redis isolation verifier unavailable; real-service test not run")
 
 
 def seed_posted_event(engine: Engine):
@@ -147,14 +157,15 @@ def test_redis_success_then_postgres_failure_recovers_on_redelivery(pg_engine: E
     event_id, _, _, _, raw = seed_posted_event(pg_engine)
     store = FakeFeatureStore()
     consumer = FeatureProjectionConsumer(store)
-    calls = 0
 
     def failing_factory():
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            return Session(pg_engine)
-        raise RuntimeError("simulated inbox database failure")
+        session = Session(pg_engine)
+
+        def fail_commit(_session):
+            raise RuntimeError("simulated inbox database failure")
+
+        event.listen(session, "before_commit", fail_commit)
+        return session
 
     with pytest.raises(RuntimeError, match="simulated"):
         consumer.process_message(failing_factory, raw)
@@ -218,16 +229,16 @@ def test_real_redis_projection_recovers_after_postgres_inbox_commit_failure(
             nonlocal calls
             calls += 1
             session = Session(pg_engine)
-            if calls == 2:
 
-                def fail_commit(_session):
-                    raise RuntimeError("injected_inbox_commit_failure")
+            def fail_commit(_session):
+                raise RuntimeError("injected_inbox_commit_failure")
 
-                event.listen(session, "before_commit", fail_commit)
+            event.listen(session, "before_commit", fail_commit)
             return session
 
         with pytest.raises(RuntimeError, match="injected_inbox_commit_failure"):
             consumer.process_message(failing_factory, raw)
+        assert calls == 1
         assert store.get_metrics("v1")["events_processed_total"] == 1
         with Session(pg_engine) as session:
             assert (
@@ -336,110 +347,23 @@ def test_real_redis_unavailable_endpoint_does_not_commit_feature_inbox(pg_engine
         store.close()
 
 
-@pytest.mark.redis_integration
-def test_real_redis_rebuild_parity_gate_and_postgresql_loss_recovery(
-    pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
-):
-    settings = get_settings()
-    if not settings.redis_url:
-        pytest.skip("FINGUARD_REDIS_URL is not configured; live Redis integration not run")
-    store = RedisFeatureStore(
-        settings.redis_url, key_prefix=f"finguard:features:rebuild-test:{uuid4()}"
-    )
-    prefix = store.key_prefix
+def test_fixed_projection_rebuild_and_activation_rejected_without_store_access(monkeypatch):
+    from unittest.mock import Mock
+
+    store_factory = Mock(side_effect=AssertionError("unsupported request accessed Redis"))
+    monkeypatch.setattr("app.features.routes.feature_store", store_factory)
+    admin = Principal(uuid4(), "admin@example.test", "admin", "active", uuid4(), datetime.now(UTC))
+    app.dependency_overrides[get_current_user] = lambda: admin
+    app.dependency_overrides[get_db_session] = lambda: None
+    app.dependency_overrides[get_settings] = lambda: Settings(_env_file=None)
     try:
-        assert store.ping()
-        store.initialize_active("v1")
-        first_id, _, source_id, _, _ = seed_posted_event(pg_engine)
-        first = seed_posted_event(pg_engine)
-        # Keep the initial committed row projected before candidate construction begins.
-        with Session(pg_engine) as session:
-            outbox = session.get(OutboxEvent, first_id)
-            first_raw = serialize_event(envelope_from_outbox(outbox, outbox.correlation_id))
-        consumer = FeatureProjectionConsumer(store)
-
-        def factory():
-            return Session(pg_engine)
-
-        assert consumer.process_message(factory, first_raw)
-
-        store.begin_rebuild("candidate-good")
-        assert store.get_metrics("candidate-good")["rebuild_status"] == "running"
-        assert store.get_events(source_id, "INR", datetime.now(UTC), "v1")
-
-        _, _, second_source_id, _, second_raw = first
-        assert consumer.process_message(factory, second_raw)
-        assert store.get_events(source_id, "INR", datetime.now(UTC), "v1")
-        assert store.get_events(second_source_id, "INR", datetime.now(UTC), "candidate-good")
-
-        history_count = rebuild_projection(factory, store, "candidate-good", batch_size=1)
-        assert history_count >= 2
-        assert store.get_metrics("candidate-good")["rebuild_status"] == "ready"
-        assert store.get_metrics("candidate-good")["rebuild_progress"] == history_count
-        assert store.active_version() == "v1"
-        with Session(pg_engine) as session:
-            expected = compare_projection_to_database(session, store, "candidate-good")
-        assert expected["matches"]
-        assert expected["comparison_source"] == "postgresql_history"
-
-        assert rebuild_projection(factory, store, "candidate-bad", batch_size=10) == history_count
-        from app.features.schemas import FeatureEvent
-
-        extra = FeatureEvent(
-            event_id=uuid4(),
-            occurred_at=datetime.now(UTC),
-            source_account_id=source_id,
-            destination_account_id=uuid4(),
-            amount_minor=444,
-            currency="INR",
-        )
-        store.apply_event(extra, f"unexpected-{extra.event_id}", "candidate-bad")
-        with Session(pg_engine) as session:
-            assert not compare_projection_to_database(session, store, "candidate-bad")["matches"]
-
-        admin = Principal(
-            uuid4(), "admin@example.test", "admin", "active", uuid4(), datetime.now(UTC)
-        )
-        api_settings = Settings(
-            _env_file=None,
-            database_url=str(pg_engine.url),
-            redis_url=settings.redis_url,
-        )
-        monkeypatch.setattr("app.features.routes.feature_store", lambda _settings: store)
-
-        def db_session():
-            with Session(pg_engine, expire_on_commit=False) as session:
-                yield session
-
-        app.dependency_overrides[get_current_user] = lambda: admin
-        app.dependency_overrides[get_db_session] = db_session
-        app.dependency_overrides[get_settings] = lambda: api_settings
-        try:
-            with TestClient(app) as client:
-                failed = client.post("/api/v1/features/projections/candidate-bad/activate")
-                assert failed.status_code == 409
-                assert failed.json()["error"]["code"] == "projection_parity_failed"
-                assert store.active_version() == "v1"
-
-                # Simulate the active Redis namespace being lost; candidate recovery is
-                # validated against committed PostgreSQL history before activation.
-                store.client.set(f"{prefix}:control:active", "lost-v1")
-                assert rebuild_projection(factory, store, "candidate-recovery") == history_count
-                recovered = client.post("/api/v1/features/projections/candidate-recovery/activate")
-                assert recovered.status_code == 200
-                assert recovered.json()["active_projection_version"] == "candidate-recovery"
-                assert recovered.json()["comparison"]["comparison_source"] == "postgresql_history"
-                assert store.active_version() == "candidate-recovery"
-        finally:
-            app.dependency_overrides.clear()
+        with TestClient(app) as client:
+            result = client.post("/api/v1/features/projections/v2/activate")
+            assert result.status_code == 409
+            assert result.json()["error"]["code"] == "projection_activation_unavailable"
+        store_factory.assert_not_called()
     finally:
-        for version in ("v1", "candidate-good", "candidate-bad", "candidate-recovery"):
-            for suffix in ("dedup", "metrics", "accounts"):
-                store.client.expire(f"{prefix}:{version}:{suffix}", 60)
-            store.client.expire(f"{prefix}:rebuild:{version}", 60)
-        store.client.expire(f"{prefix}:control:active", 60)
-        store.client.expire(f"{prefix}:control:building", 60)
-        store.close()
+        app.dependency_overrides.clear()
 
 
 def test_legacy_posted_event_without_account_ids_uses_database_fallback(pg_engine: Engine):
@@ -448,6 +372,13 @@ def test_legacy_posted_event_without_account_ids_uses_database_fallback(pg_engin
     legacy_payload = dict(envelope.payload)
     legacy_payload.pop("source_account_id")
     legacy_payload.pop("destination_account_id")
+    # A legacy envelope is valid only if that payload is the committed outbox source.
+    with pg_engine.begin() as connection:
+        connection.execute(
+            update(OutboxEvent)
+            .where(OutboxEvent.id == event_id)
+            .values(payload={"schema_version": 1, **legacy_payload})
+        )
     legacy_raw = serialize_event(envelope.model_copy(update={"payload": legacy_payload}))
     store = FakeFeatureStore()
     consumer = FeatureProjectionConsumer(store)
@@ -462,7 +393,7 @@ def test_legacy_posted_event_without_account_ids_uses_database_fallback(pg_engin
         )
 
 
-def test_history_is_point_in_time_and_rebuild_uses_a_separate_version(pg_engine: Engine):
+def test_history_is_point_in_time_and_rebuild_is_unsupported(pg_engine: Engine):
     event_id, _, source_id, _, _ = seed_posted_event(pg_engine)
     store = FakeFeatureStore()
     consumer = FeatureProjectionConsumer(store)
@@ -478,23 +409,12 @@ def test_history_is_point_in_time_and_rebuild_uses_a_separate_version(pg_engine:
     def factory():
         return Session(pg_engine)
 
-    calls = 0
-
-    def interrupted_factory():
-        nonlocal calls
-        calls += 1
-        if calls == 2:
-            raise RuntimeError("simulated rebuild interruption")
-        return Session(pg_engine)
-
-    with pytest.raises(RuntimeError, match="rebuild interruption"):
-        rebuild_projection(interrupted_factory, store, "v2", batch_size=1)
-    assert store.get_metrics("v2")["rebuild_status"] == "failed"
-    rebuilt_count = rebuild_projection(factory, store, "v2", batch_size=1000)
-    assert rebuilt_count >= 1
+    before = store.get_events(source_id, "INR", datetime.now(UTC), "v1")
+    with pytest.raises(RuntimeError, match="projection_rebuild_unavailable"):
+        rebuild_projection(factory, store, "v2", batch_size=1)
     assert store.active_version() == "v1"
-    assert store.get_events(source_id, "INR", datetime.now(UTC), "v2")
-    assert store.get_metrics("v2")["rebuild_status"] == "ready"
+    assert store.get_events(source_id, "INR", datetime.now(UTC), "v1") == before
+    assert not store.get_events(source_id, "INR", datetime.now(UTC), "v2")
 
 
 def test_feature_api_is_internal_and_customer_access_is_denied(
@@ -519,6 +439,8 @@ def test_feature_api_is_internal_and_customer_access_is_denied(
         with Session(pg_engine, expire_on_commit=False) as session:
             yield session
 
+    # Reuse the isolated fixture pool. str(URL) masks the password and cannot reconnect.
+    monkeypatch.setattr("app.features.routes.get_engine", lambda _: pg_engine)
     settings = Settings(_env_file=None, database_url=str(pg_engine.url))
     app.dependency_overrides[get_db_session] = db_session
     app.dependency_overrides[get_settings] = lambda: settings
