@@ -1,11 +1,11 @@
 """Protected internal feature retrieval, health, and projection operations."""
 
-import re
 from datetime import UTC, datetime
 from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Query, status
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.auth.dependencies import CurrentUser
@@ -14,8 +14,6 @@ from app.core.config import Settings, get_settings
 from app.core.errors import DomainError
 from app.db.session import get_db_session, get_engine
 from app.features.historical import (
-    compare_projection,
-    compare_projection_to_database,
     historical_account_features,
     rebuild_projection,
 )
@@ -24,6 +22,7 @@ from app.features.service import (
     feature_health,
     feature_store,
     get_account_features,
+    resolve_feature_version,
 )
 from app.models import Account
 
@@ -81,6 +80,7 @@ def read_account_features(
             account.currency,
             as_of_timestamp or datetime.now(UTC),
             settings,
+            version=resolve_feature_version(settings, session),
         )
     except FeatureUnavailable as exc:
         raise DomainError("feature_data_unavailable", str(exc), 409) from exc
@@ -102,11 +102,21 @@ def read_account_feature_history(
     account = session.get(Account, account_id)
     if account is None:
         raise DomainError("account_not_found", "Account not found", 404)
+    try:
+        items = historical_account_features(session, account.id, account.currency, limit)
+    except SQLAlchemyError:
+        try:
+            session.rollback()
+        except SQLAlchemyError:
+            session.invalidate()
+        raise DomainError(
+            "feature_history_unavailable", "Feature history is unavailable", 503
+        ) from None
     return {
         "account_id": str(account.id),
         "currency": account.currency,
         "source": "posted_journals_and_transaction_outbox",
-        "items": historical_account_features(session, account.id, account.currency, limit),
+        "items": items,
     }
 
 
@@ -129,19 +139,7 @@ def request_projection_rebuild(
 ) -> dict:
     if user.role != "admin":
         raise DomainError("forbidden", "Permission denied", 403)
-    store = _require_store(settings)
-    if not settings.database_url:
-        raise DomainError("database_unavailable", "Database is not configured", 503)
-    if version == store.active_version():
-        raise DomainError("active_projection_rebuild", "Cannot rebuild the active projection", 409)
-    if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", version):
-        raise DomainError("invalid_projection_version", "Invalid projection version", 422)
-    try:
-        store.ping()
-    except Exception as exc:
-        raise DomainError("feature_store_unavailable", "Feature store is unavailable", 503) from exc
-    background_tasks.add_task(_background_rebuild, settings, version)
-    return {"projection_version": version, "status": "accepted"}
+    raise DomainError("projection_rebuild_unavailable", "Projection rebuild is unsupported", 409)
 
 
 @router.get("/rebuild/{version}")
@@ -167,23 +165,11 @@ def activate_projection(
 ) -> dict:
     if user.role != "admin":
         raise DomainError("forbidden", "Permission denied", 403)
-    store = _require_store(settings)
-    try:
-        status_info = store.get_metrics(version)
-    except Exception as exc:
-        raise DomainError("feature_store_unavailable", "Feature store is unavailable", 503) from exc
-    if status_info.get("rebuild_status") != "ready":
-        raise DomainError("projection_not_ready", "Projection rebuild is not complete", 409)
-    try:
-        comparison = compare_projection(store, version)
-        if not comparison["matches"]:
-            # If Redis data was lost, the old active namespace may be empty or stale.
-            # Validate the rebuilt candidate against committed PostgreSQL history.
-            comparison = compare_projection_to_database(session, store, version)
-    except Exception as exc:
-        raise DomainError("feature_store_unavailable", "Feature store is unavailable", 503) from exc
-    if not comparison["matches"]:
-        raise DomainError("projection_parity_failed", "Projection comparison failed", 409)
-    if not store.activate(version):
-        raise DomainError("projection_activation_failed", "Projection could not be activated", 409)
-    return {"active_projection_version": version, "comparison": comparison}
+    # Parity spans multiple Redis operations and may also read PostgreSQL. No
+    # cross-process writer fence binds that comparison to activation, so even a
+    # matching result cannot authorize a safe switch. Keep the active version.
+    raise DomainError(
+        "projection_activation_unavailable",
+        "Projection activation is unavailable until writer fencing is qualified",
+        409,
+    )

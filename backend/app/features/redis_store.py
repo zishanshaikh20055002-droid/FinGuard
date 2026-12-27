@@ -9,6 +9,7 @@ from app.features.definitions import EVENT_RETENTION, FEATURE_SCHEMA_VERSION
 from app.features.schemas import FeatureEvent, ProjectionRecord
 
 APPLY_SCRIPT = r"""
+if redis.call('GET', ARGV[11]) ~= 'v1' or redis.call('SCARD', ARGV[12]) ~= 0 then return -5 end
 local expected = {'hash','zset','zset','hash','hash','hash','set','hash','hash'}
 for i = 1, 9 do
   local actual = redis.call('TYPE', KEYS[i]).ok
@@ -23,6 +24,11 @@ for _, field in ipairs(counters) do
   local value = redis.call('HGET', KEYS[6], field)
   if value and not tonumber(value) then return -2 end
 end
+-- Validate cleanup work before any mutation; never silently truncate expiry.
+local now = redis.call('TIME')
+local cutoff = tonumber(now[1]) + tonumber(now[2]) / 1000000 - tonumber(ARGV[9])
+if redis.call('ZCOUNT', KEYS[2], '-inf', '(' .. cutoff) > 10000 or
+   redis.call('ZCOUNT', KEYS[3], '-inf', '(' .. cutoff) > 10000 then return -4 end
 local existing = redis.call('HGET', KEYS[1], ARGV[1])
 if existing then
   if existing ~= ARGV[2] then return -1 end
@@ -34,7 +40,6 @@ redis.call('HSET', KEYS[4], ARGV[1], ARGV[4])
 redis.call('ZADD', KEYS[3], ARGV[3], ARGV[1])
 redis.call('HSET', KEYS[5], ARGV[1], ARGV[5])
 redis.call('SADD', KEYS[7], ARGV[6] .. ':' .. ARGV[7], ARGV[8] .. ':' .. ARGV[7])
-local now = redis.call('TIME')
 local updated_at = tonumber(now[1]) + tonumber(now[2]) / 1000000
 redis.call('HSET', KEYS[8], 'last_projection_update', updated_at)
 redis.call('HSET', KEYS[9], 'last_projection_update', updated_at)
@@ -44,7 +49,6 @@ redis.call('EXPIRE', KEYS[4], ARGV[10])
 redis.call('EXPIRE', KEYS[5], ARGV[10])
 redis.call('EXPIRE', KEYS[8], ARGV[10])
 redis.call('EXPIRE', KEYS[9], ARGV[10])
-local cutoff = tonumber(now[1]) + tonumber(now[2]) / 1000000 - tonumber(ARGV[9])
 local old_source = redis.call('ZRANGEBYSCORE', KEYS[2], '-inf', '(' .. cutoff)
 for _, id in ipairs(old_source) do
   redis.call('ZREM', KEYS[2], id)
@@ -66,6 +70,37 @@ redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
 return 1
 """
 
+# Fenced path reuses the actual projection mutation and rejects before writes if
+# its namespace fence is absent/stale or expiration cleanup would exceed budget.
+FENCED_APPLY_SCRIPT = (
+    r"""
+if redis.call('GET', KEYS[10]) ~= ARGV[11] then return -3 end
+local now = redis.call('TIME')
+local cutoff = tonumber(now[1]) + tonumber(now[2]) / 1000000 - tonumber(ARGV[9]) + 1
+if redis.call('ZCOUNT', KEYS[2], '-inf', '(' .. cutoff) > 10000 or
+   redis.call('ZCOUNT', KEYS[3], '-inf', '(' .. cutoff) > 10000 then return -4 end
+"""
+    + APPLY_SCRIPT
+)
+
+# Candidate lifecycle writes are atomically checked against an owner-scoped
+# transition fence. This interface is inactive until coordinated integration.
+FENCED_REBUILD_SCRIPT = r"""
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return -1 end
+local action = ARGV[2]
+if action == 'begin' then
+  redis.call('SADD', KEYS[3], ARGV[3])
+  redis.call('HSET', KEYS[2], 'status', 'running', 'processed', 0)
+elseif action == 'progress' then
+  redis.call('HSET', KEYS[2], 'status', 'running', 'processed', ARGV[4], 'last_event_time', ARGV[5])
+elseif action == 'complete' then
+  redis.call('HSET', KEYS[2], 'status', 'ready')
+elseif action == 'failed' then
+  redis.call('HSET', KEYS[2], 'status', 'failed', 'last_error_type', ARGV[5])
+else return -2 end
+return 1
+"""
+
 READ_EVENTS_SCRIPT = r"""
 local ids = redis.call('ZRANGEBYSCORE', KEYS[1], ARGV[1], ARGV[2])
 local result = {}
@@ -77,6 +112,37 @@ end
 return result
 """
 
+# Atomic scripts reject before returning any member or row. Candidate counts are
+# deliberately conservative: unmarked rows consume the same budget.
+BOUNDED_ACCOUNTS_SCRIPT = r"""
+local limit = tonumber(ARGV[1])
+if not limit or limit < 1 or limit > 10000 then return redis.error_reply('invalid_limit') end
+if redis.call('SCARD', KEYS[1]) > limit then return {-1} end
+local members = redis.call('SMEMBERS', KEYS[1])
+local result = {0}
+for _, member in ipairs(members) do
+  if redis.call('EXISTS', ARGV[2] .. member .. ':events') == 1 then
+    table.insert(result, member)
+  end
+end
+return result
+"""
+
+BOUNDED_EVENTS_SCRIPT = r"""
+local limit = tonumber(ARGV[3])
+if not limit or limit < 0 or limit > 20000 then return redis.error_reply('invalid_limit') end
+local ids = redis.call('ZRANGEBYSCORE', KEYS[1], ARGV[1], ARGV[2], 'LIMIT', 0, limit + 1)
+if #ids > limit then return {-1} end
+local result = {#ids}
+for _, id in ipairs(ids) do
+  local marker = redis.call('HGET', KEYS[3], id)
+  local row = marker and redis.call('HGET', KEYS[2], id)
+  if row then table.insert(result, row) end
+end
+return result
+"""
+
+
 ACTIVATE_SCRIPT = r"""
 if redis.call('HGET', KEYS[1], 'status') ~= 'ready' then return 0 end
 redis.call('SET', KEYS[2], ARGV[1])
@@ -84,6 +150,10 @@ redis.call('SREM', KEYS[3], ARGV[1])
 redis.call('HSET', KEYS[1], 'status', 'active')
 return 1
 """
+
+
+class HistoricalReadLimitExceeded(RuntimeError):
+    """A complete bounded historical read is not possible."""
 
 
 class RedisFeatureStore:
@@ -101,7 +171,13 @@ class RedisFeatureStore:
         )
         self.key_prefix = key_prefix.rstrip(":")
         self._apply = self.client.register_script(APPLY_SCRIPT)
+        self._fenced_apply = self.client.register_script(FENCED_APPLY_SCRIPT)
+        self._fenced_rebuild = self.client.register_script(FENCED_REBUILD_SCRIPT)
         self._read_events = self.client.register_script(READ_EVENTS_SCRIPT)
+        self._bounded_accounts = self.client.register_script(BOUNDED_ACCOUNTS_SCRIPT)
+        self._bounded_events = lambda *, keys, args: self.client.eval_ro(
+            BOUNDED_EVENTS_SCRIPT, len(keys), *keys, *args
+        )
         self._activate = self.client.register_script(ACTIVATE_SCRIPT)
 
     def _version(self, version: str) -> str:
@@ -114,6 +190,23 @@ class RedisFeatureStore:
         return f"{base}:events", f"{base}:data", f"{base}:meta"
 
     def apply_event(self, event: FeatureEvent, fingerprint: str, version: str = "v1") -> str:
+        if version != "v1" or self.active_version() != "v1":
+            raise RuntimeError("fixed_projection_state_unavailable")
+        return self._apply_event(event, fingerprint, version, None)
+
+    def apply_event_fenced(
+        self, event: FeatureEvent, fingerprint: str, version: str, generation: int
+    ) -> str:
+        """Inactive integration interface; admission must be committed by the caller."""
+        if (
+            not isinstance(generation, int)
+            or isinstance(generation, bool)
+            or not 0 <= generation <= 2**63 - 1
+        ):
+            raise ValueError("invalid_generation")
+        raise RuntimeError("coordinated_projection_unavailable")
+
+    def _apply_event(self, event, fingerprint, version, generation):
         root = self._version(version)
         source_events, source_data, source_meta = self._account_keys(
             event.source_account_id, event.currency, version
@@ -141,33 +234,42 @@ class RedisFeatureStore:
             direction="incoming",
         ).model_dump_json()
         try:
-            result = self._apply(
-                keys=[
-                    f"{root}:dedup",
-                    source_events,
-                    destination_events,
-                    source_data,
-                    destination_data,
-                    f"{root}:metrics",
-                    f"{root}:accounts",
-                    source_meta,
-                    destination_meta,
-                ],
-                args=[
-                    str(event.event_id),
-                    fingerprint,
-                    repr(event_time),
-                    source_data_json,
-                    destination_data_json,
-                    str(event.source_account_id),
-                    event.currency,
-                    str(event.destination_account_id),
-                    str(EVENT_RETENTION.total_seconds()),
-                    str(int(EVENT_RETENTION.total_seconds())),
-                ],
+            script = self._apply if generation is None else self._fenced_apply
+            keys = [
+                f"{root}:dedup",
+                source_events,
+                destination_events,
+                source_data,
+                destination_data,
+                f"{root}:metrics",
+                f"{root}:accounts",
+                source_meta,
+                destination_meta,
+            ]
+            args = [
+                str(event.event_id),
+                fingerprint,
+                repr(event_time),
+                source_data_json,
+                destination_data_json,
+                str(event.source_account_id),
+                event.currency,
+                str(event.destination_account_id),
+                str(EVENT_RETENTION.total_seconds()),
+                str(int(EVENT_RETENTION.total_seconds())),
+            ]
+            args.extend(
+                [f"{self.key_prefix}:control:active", f"{self.key_prefix}:control:building"]
             )
+            result = script(keys=keys, args=args)
         except Exception as exc:
             raise RuntimeError("feature_store_update_failed") from exc
+        if result == -5:
+            raise RuntimeError("fixed_projection_state_unavailable")
+        if result == -3:
+            raise RuntimeError("feature_store_fence_rejected")
+        if result == -4:
+            raise RuntimeError("feature_store_cleanup_limit")
         if result == -1:
             raise ValueError("event_id_payload_mismatch")
         if result == -2:
@@ -177,12 +279,11 @@ class RedisFeatureStore:
     def get_events(
         self, account_id: UUID, currency: str, as_of: datetime, version: str = "v1"
     ) -> list[FeatureEvent]:
-        event_key, data_key, _ = self._account_keys(account_id, currency, version)
-        lower = (as_of - timedelta(days=7)).timestamp()
-        rows = self._read_events(
-            keys=[event_key, data_key, f"{self._version(version)}:dedup"],
-            args=[repr(lower), f"({as_of.timestamp()}"],
-        )
+        events, _ = self.bounded_historical_events(account_id, currency, as_of, version, 10000)
+        return events
+
+    @staticmethod
+    def _decode_events(rows) -> list[FeatureEvent]:
         records = [ProjectionRecord.model_validate_json(row) for row in rows]
         return [
             FeatureEvent(
@@ -203,6 +304,41 @@ class RedisFeatureStore:
             )
             for record in records
         ]
+
+    def bounded_historical_accounts(self, version: str, limit: int) -> list[tuple[UUID, str]]:
+        if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 10000:
+            raise ValueError("invalid_historical_account_limit")
+        root = self._version(version)
+        result = self._bounded_accounts(keys=[f"{root}:accounts"], args=[limit, f"{root}:account:"])
+        if not result or int(result[0]) not in (0, -1):
+            raise RuntimeError("invalid_bounded_account_response")
+        if int(result[0]) == -1:
+            raise HistoricalReadLimitExceeded("historical account limit exceeded")
+        if len(result) - 1 > limit:
+            raise RuntimeError("invalid_bounded_account_response")
+        accounts = []
+        for member in result[1:]:
+            account, currency = member.rsplit(":", 1)
+            accounts.append((UUID(account), currency))
+        return sorted(accounts, key=lambda item: (str(item[0]), item[1]))
+
+    def bounded_historical_events(self, account_id, currency, as_of, version, limit):
+        if not isinstance(limit, int) or isinstance(limit, bool) or not 0 <= limit <= 20000:
+            raise ValueError("invalid_historical_event_limit")
+        event_key, data_key, _ = self._account_keys(account_id, currency, version)
+        lower = (as_of - timedelta(days=7)).timestamp()
+        result = self._bounded_events(
+            keys=[event_key, data_key, f"{self._version(version)}:dedup"],
+            args=[repr(lower), f"({as_of.timestamp()}", limit],
+        )
+        if not result:
+            raise RuntimeError("invalid_bounded_event_response")
+        count = int(result[0])
+        if count == -1:
+            raise HistoricalReadLimitExceeded("historical raw event limit exceeded")
+        if not 0 <= count <= limit or len(result) - 1 > count:
+            raise RuntimeError("invalid_bounded_event_response")
+        return self._decode_events(result[1:]), count
 
     def get_metrics(self, version: str = "v1") -> dict:
         values = self.client.hgetall(f"{self._version(version)}:metrics")
@@ -255,16 +391,19 @@ class RedisFeatureStore:
         return datetime.fromtimestamp(float(value), tz=UTC) if value else None
 
     def active_version(self) -> str:
-        return self.client.get(f"{self.key_prefix}:control:active") or "v1"
+        active = self.client.get(f"{self.key_prefix}:control:active")
+        if active != "v1" or self.client.scard(f"{self.key_prefix}:control:building") != 0:
+            raise RuntimeError("fixed_projection_state_unavailable")
+        return "v1"
 
     def initialize_active(self, version: str) -> None:
-        self._version(version)
-        self.client.set(f"{self.key_prefix}:control:active", version, nx=True)
+        if version != "v1":
+            raise ValueError("only_fixed_v1_supported")
+        # No implicit adoption of missing or ambiguous historical Redis state.
+        self.active_version()
 
     def write_versions(self) -> list[str]:
-        values = set(self.client.smembers(f"{self.key_prefix}:control:building"))
-        values.add(self.active_version())
-        return sorted(values)
+        return [self.active_version()]
 
     def list_accounts(self, version: str) -> list[tuple[UUID, str]]:
         result = []
@@ -276,39 +415,23 @@ class RedisFeatureStore:
                 result.append((account_id, currency))
         return sorted(result, key=lambda item: (str(item[0]), item[1]))
 
+    def coordinated_rebuild_lifecycle(self, *args, **kwargs):
+        raise RuntimeError("projection_rebuild_unavailable")
+
     def begin_rebuild(self, version: str) -> None:
-        self._version(version)
-        self.client.sadd(f"{self.key_prefix}:control:building", version)
-        self.client.hset(
-            f"{self.key_prefix}:rebuild:{version}", mapping={"status": "running", "processed": 0}
-        )
+        raise RuntimeError("projection_rebuild_unavailable")
 
     def update_rebuild(self, version: str, processed: int, last_event_time: str | None) -> None:
-        values = {"status": "running", "processed": processed}
-        if last_event_time:
-            values["last_event_time"] = last_event_time
-        self.client.hset(f"{self.key_prefix}:rebuild:{version}", mapping=values)
+        raise RuntimeError("projection_rebuild_unavailable")
 
     def complete_rebuild(self, version: str) -> None:
-        self.client.hset(f"{self.key_prefix}:rebuild:{version}", "status", "ready")
+        raise RuntimeError("projection_rebuild_unavailable")
 
     def fail_rebuild(self, version: str, error_type: str) -> None:
-        self.client.hset(
-            f"{self.key_prefix}:rebuild:{version}",
-            mapping={"status": "failed", "last_error_type": error_type[:80]},
-        )
+        raise RuntimeError("projection_rebuild_unavailable")
 
     def activate(self, version: str) -> bool:
-        return bool(
-            self._activate(
-                keys=[
-                    f"{self.key_prefix}:rebuild:{version}",
-                    f"{self.key_prefix}:control:active",
-                    f"{self.key_prefix}:control:building",
-                ],
-                args=[version],
-            )
-        )
+        raise RuntimeError("projection_activation_unavailable")
 
     def close(self) -> None:
         self.client.close()

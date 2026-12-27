@@ -7,8 +7,13 @@ from uuid import UUID
 from app.core.config import Settings
 from app.features.calculator import calculate_account_features
 from app.features.definitions import EVENT_RETENTION, FEATURE_SCHEMA_VERSION
-from app.features.redis_store import RedisFeatureStore
+from app.features.projection_control import ProjectionUnavailable, resolve_active_version
+from app.features.redis_store import HistoricalReadLimitExceeded, RedisFeatureStore
 from app.features.schemas import AccountFeatures
+
+# Online exact feature computation accepts at most 10,000 raw seven-day candidates.
+# This local ceiling is a resource safeguard, not a capacity claim.
+MAX_ONLINE_RAW_EVENTS = 10_000
 
 
 class FeatureUnavailable(RuntimeError):
@@ -20,12 +25,31 @@ def _redis_store(url: str) -> RedisFeatureStore:
     return RedisFeatureStore(url)
 
 
-def feature_store(settings: Settings) -> RedisFeatureStore | None:
-    if not settings.redis_url:
+def feature_store(settings: Settings, *, role: str = "reader") -> RedisFeatureStore | None:
+    if role not in ("reader", "writer", "provisioner"):
+        raise ValueError("invalid Redis role")
+    url = {
+        "reader": settings.redis_url,
+        "writer": settings.redis_writer_url,
+        "provisioner": settings.redis_provisioning_url,
+    }[role]
+    if not url:
         return None
-    store = _redis_store(settings.redis_url)
-    store.initialize_active(settings.feature_projection_version)
+    store = _redis_store(url)
+    if role != "provisioner" and not getattr(settings, "projection_authoritative_mode", False):
+        store.initialize_active(settings.feature_projection_version)
     return store
+
+
+def resolve_feature_version(settings: Settings, session) -> str | None:
+    if not getattr(settings, "projection_authoritative_mode", False):
+        return None
+    if session is None:
+        raise FeatureUnavailable("authoritative projection metadata unavailable")
+    try:
+        return resolve_active_version(session)
+    except ProjectionUnavailable as exc:
+        raise FeatureUnavailable("authoritative projection metadata unavailable") from exc
 
 
 def get_account_features(
@@ -44,10 +68,16 @@ def get_account_features(
         raise ValueError("as_of_timestamp cannot be in the future")
     if as_of < now - (EVENT_RETENTION - timedelta(days=7)):
         raise FeatureUnavailable("requested timestamp is outside online feature retention")
+    if getattr(settings, "projection_authoritative_mode", False) and version is None:
+        raise FeatureUnavailable("authoritative projection version required")
     version = version or store.active_version()
-    events = store.get_events(account_id, currency, as_of, version)
+    try:
+        events, _ = store.bounded_historical_events(
+            account_id, currency, as_of, version, MAX_ONLINE_RAW_EVENTS
+        )
+    except HistoricalReadLimitExceeded as exc:
+        raise FeatureUnavailable("online feature history exceeds supported limit") from exc
     values = calculate_account_features(account_id, currency, as_of, events)
-    store.store_features(account_id, currency, as_of, values, version)
     account_update = store.account_last_update(account_id, currency, version)
     metrics = store.get_metrics(version)
     last_projection_update = metrics.get("last_projection_update")
@@ -59,7 +89,12 @@ def get_account_features(
     account_age = (
         None if account_update is None else max(0.0, (now - account_update).total_seconds())
     )
-    freshness_age = max((value for value in (age, account_age) if value is not None), default=None)
+    # Global activity cannot establish that this account was processed.
+    freshness_age = (
+        max(value for value in (age, account_age) if value is not None)
+        if account_age is not None
+        else None
+    )
     freshness = (
         "unknown"
         if freshness_age is None
@@ -71,13 +106,15 @@ def get_account_features(
         feature_schema_version=FEATURE_SCHEMA_VERSION,
         as_of_timestamp=as_of,
         values=values,
-        last_projection_update=account_update or last_projection_update,
+        last_projection_update=account_update,
         freshness_seconds=freshness_age,
         freshness=freshness,
     )
 
 
 def feature_health(store, settings: Settings) -> dict:
+    if getattr(settings, "projection_authoritative_mode", False):
+        return {"status": "degraded", "redis": "unknown", "projection": "authoritative_unqualified"}
     if store is None:
         return {"status": "degraded", "redis": "not_configured", "projection": "paused"}
     try:

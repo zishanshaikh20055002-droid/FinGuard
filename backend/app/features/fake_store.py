@@ -116,6 +116,31 @@ class FakeFeatureStore:
                 key=lambda item: (str(item[0]), item[1]),
             )
 
+    def bounded_historical_accounts(self, version, limit):
+        from app.features.redis_store import HistoricalReadLimitExceeded
+
+        with self._lock:
+            accounts = self.list_accounts(version)
+            if len(accounts) > limit:
+                raise HistoricalReadLimitExceeded("historical account limit exceeded")
+            return accounts
+
+    def bounded_historical_events(self, account_id, currency, as_of, version, limit):
+        from datetime import timedelta
+
+        from app.features.redis_store import HistoricalReadLimitExceeded
+
+        with self._lock:
+            events = [
+                event
+                for event in self.get_events(account_id, currency, as_of, version)
+                if event.occurred_at >= as_of - timedelta(days=7)
+            ]
+            events.sort(key=lambda event: (event.occurred_at, str(event.event_id)))
+            if len(events) > limit:
+                raise HistoricalReadLimitExceeded("historical raw event limit exceeded")
+            return events, len(events)
+
     def account_last_update(self, account_id: UUID, currency: str, version: str) -> datetime | None:
         with self._lock:
             return self._account_updates.get((version, account_id, currency))
