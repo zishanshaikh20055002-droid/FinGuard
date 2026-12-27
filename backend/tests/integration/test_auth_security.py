@@ -2,6 +2,8 @@
 
 import hashlib
 import sys
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
@@ -11,16 +13,16 @@ import pytest
 from backend.scripts import create_admin
 from backend.scripts.seed_demo import seed
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine, insert, select, update
+from sqlalchemy import Engine, event, func, insert, select, text, update
 from sqlalchemy.orm import Session
 
 from app.auth.dependencies import get_auth_db_session
-from app.auth.security import hash_password
+from app.auth.security import hash_password, verify_password
 from app.core.config import Settings, get_settings
 from app.db.session import get_db_session
 from app.ledger.posting import post_transfer
 from app.main import app
-from app.models import Account, AuthAuditEvent, RefreshToken, Transaction, User
+from app.models import Account, AuthAuditEvent, AuthSession, RefreshToken, Transaction, User
 
 pytestmark = pytest.mark.integration
 PASSWORD = "Correct Battery Horse 123!"
@@ -454,6 +456,60 @@ def test_authorized_transfer_replay_and_reversal_hide_from_other_customer(
     )
     assert alien.status_code == 404 and "transaction_id" not in alien.json()
     transaction_id = first.json()["transaction_id"]
+    assert client.get(f"/api/v1/accounts/{source}", headers=headers(eve_auth)).status_code == 404
+    assert (
+        client.get(f"/api/v1/accounts/{source}/balance", headers=headers(eve_auth)).status_code
+        == 404
+    )
+    assert client.get("/api/v1/accounts?limit=25", headers=headers(eve_auth)).json()["items"] == []
+    assert (
+        client.get("/api/v1/transactions?limit=100", headers=headers(eve_auth)).json()["items"]
+        == []
+    )
+    assert (
+        client.get(
+            f"/api/v1/native-intelligence/observations?transaction_id={transaction_id}",
+            headers=headers(eve_auth),
+        ).status_code
+        == 403
+    )
+    analyst_email, _ = user_with_role(pg_engine, "analyst")
+    analyst_auth = login(client, analyst_email)
+    assert (
+        client.get(
+            f"/api/v1/transactions/{transaction_id}", headers=headers(analyst_auth)
+        ).status_code
+        == 200
+    )
+    investigation = client.post(
+        "/api/v1/native-intelligence/investigations",
+        json={"transaction_id": transaction_id},
+        headers=headers(analyst_auth),
+    )
+    assert investigation.status_code == 201
+    investigation_id = investigation.json()["id"]
+    assert (
+        client.get(
+            f"/api/v1/native-intelligence/investigations/{investigation_id}",
+            headers=headers(eve_auth),
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            f"/api/v1/native-intelligence/investigations/{investigation_id}/feedback",
+            json={"status": "confirmed_fraud"},
+            headers=headers(eve_auth),
+        ).status_code
+        == 403
+    )
+    assert (
+        client.get(
+            "/api/v1/native-intelligence/investigations?limit=100&offset=0",
+            headers=headers(analyst_auth),
+        ).status_code
+        == 200
+    )
     assert (
         client.get(f"/api/v1/transactions/{transaction_id}", headers=headers(eve_auth)).status_code
         == 404
@@ -520,7 +576,7 @@ def test_owned_demo_seed_is_repeatable(security_client, pg_engine: Engine) -> No
 def test_admin_provisioning_requires_explicit_rotation(
     security_client, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:
-    _, settings = security_client
+    client, settings = security_client
     email = f"provision-{uuid4()}@example.test"
     monkeypatch.setattr(create_admin, "get_settings", lambda: settings)
     monkeypatch.setattr(create_admin, "get_engine", lambda url: pg_engine)
@@ -533,6 +589,10 @@ def test_admin_provisioning_requires_explicit_rotation(
     create_admin.main()
     with pg_engine.connect() as connection:
         assert connection.scalar(select(User.role).where(User.email == email)) == "admin"
+    first = login(client, email)
+    first_cookie = client.cookies.get("fg_refresh")
+    second = login(client, email)
+    second_cookie = client.cookies.get("fg_refresh")
     with pytest.raises(SystemExit):
         create_admin.main()
     monkeypatch.setattr(
@@ -546,5 +606,619 @@ def test_admin_provisioning_requires_explicit_rotation(
             "--rotate-existing-password",
         ],
     )
+    replacement = "Another Strong Fixture 456!"
+    monkeypatch.setattr(create_admin.getpass, "getpass", lambda prompt: replacement)
     create_admin.main()
+    for auth, cookie in ((first, first_cookie), (second, second_cookie)):
+        assert client.get("/api/v1/auth/me", headers=headers(auth)).status_code == 401
+        client.cookies.set("fg_refresh", cookie, path="/api/v1/auth")
+        assert (
+            client.post(
+                "/api/v1/auth/refresh", headers={"X-CSRF-Token": auth["csrf_token"]}
+            ).status_code
+            == 401
+        )
+    assert (
+        client.post("/api/v1/auth/login", json={"email": email, "password": PASSWORD}).status_code
+        == 401
+    )
+    login(client, email, replacement)
     assert PASSWORD not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "operation,first",
+    [("login", "auth"), ("login", "rotation"), ("refresh", "auth"), ("refresh", "rotation")],
+)
+def test_rotation_lock_order_20_schedules(
+    security_client, pg_engine, monkeypatch, operation, first
+):
+    """Real service operations with an observed PostgreSQL blocker in every repetition."""
+    from app.auth.schemas import LoginRequest
+    from app.auth.service import login as service_login
+    from app.auth.service import refresh_session
+    from app.core.errors import DomainError
+
+    client, settings = security_client
+    replacement = "Different Valid Password 456!"
+    monkeypatch.setattr(create_admin, "get_settings", lambda: settings)
+    monkeypatch.setattr(create_admin, "get_engine", lambda url: pg_engine)
+    monkeypatch.setattr(create_admin.getpass, "getpass", lambda prompt: replacement)
+
+    for iteration in range(20):
+        email, user_id = user_with_role(pg_engine, "admin")
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["create_admin.py", "--email", email, "--confirm-admin", "--rotate-existing-password"],
+        )
+        with Session(pg_engine) as db:
+            initial = service_login(db, LoginRequest(email=email, password=PASSWORD), settings)
+        acquired, release, attempted = threading.Event(), threading.Event(), threading.Event()
+        pids = {}
+
+        def before(conn, cursor, statement, parameters, context, executemany):
+            name = threading.current_thread().name
+            if name not in ("er05-first", "er05-second"):
+                return
+            if "FOR UPDATE" in statement.upper() and "FROM users" in statement:
+                cursor.execute(
+                    "SELECT set_config('application_name', %s, true), pg_backend_pid()", (name,)
+                )
+                pids[name] = cursor.fetchone()[1]  # noqa: B023
+                if name == "er05-second":
+                    attempted.set()  # noqa: B023
+
+        def after(conn, cursor, statement, parameters, context, executemany):
+            if (
+                threading.current_thread().name == "er05-first"
+                and "FOR UPDATE" in statement.upper()
+                and "FROM users" in statement
+            ):
+                acquired.set()  # noqa: B023
+                if not release.wait(15):  # noqa: B023
+                    raise TimeoutError("test barrier timed out")
+
+        event.listen(pg_engine, "before_cursor_execute", before)
+        event.listen(pg_engine, "after_cursor_execute", after)
+
+        def auth():
+            try:
+                with Session(pg_engine, expire_on_commit=False) as db:
+                    if operation == "login":
+                        return service_login(
+                            db,
+                            LoginRequest(email=email, password=PASSWORD),  # noqa: B023
+                            settings,
+                        )
+                    return refresh_session(db, initial.refresh_token, initial.csrf_token, settings)  # noqa: B023
+            except DomainError as exc:
+                return exc
+
+        def rotation():
+            create_admin.main()
+
+        outcomes = {}
+
+        def execute(label, fn):
+            try:
+                outcomes[label] = fn()  # noqa: B023
+            except Exception as exc:
+                outcomes[label] = exc  # noqa: B023
+
+        first_fn, second_fn = (auth, rotation) if first == "auth" else (rotation, auth)
+        a = threading.Thread(target=execute, args=("first", first_fn), name="er05-first")
+        b = threading.Thread(target=execute, args=("second", second_fn), name="er05-second")
+        try:
+            a.start()
+            assert acquired.wait(10), "first operation did not lock user"
+            b.start()
+            assert attempted.wait(10), "second operation did not attempt user lock"
+            deadline = time.monotonic() + 10
+            blocked = False
+            with pg_engine.connect() as monitor:
+                while time.monotonic() < deadline:
+                    blocked = monitor.scalar(
+                        text("SELECT :holder = ANY(pg_blocking_pids(:waiter))"),
+                        {"holder": pids["er05-first"], "waiter": pids["er05-second"]},
+                    )
+                    if blocked:
+                        break
+                    threading.Event().wait(0.02)
+            assert blocked, "PostgreSQL did not report expected blocking relationship"
+        finally:
+            release.set()
+            a.join(15)
+            if b.ident is not None:
+                b.join(15)
+            event.remove(pg_engine, "before_cursor_execute", before)
+            event.remove(pg_engine, "after_cursor_execute", after)
+        assert not a.is_alive() and not b.is_alive()
+        rotated = outcomes["second" if first == "auth" else "first"]
+        assert rotated is None
+        auth_result = outcomes["first" if first == "auth" else "second"]
+        assert (
+            isinstance(auth_result, DomainError)
+            if first == "rotation"
+            else not isinstance(auth_result, Exception)
+        )
+        with Session(pg_engine) as db:
+            assert verify_password(replacement, db.get(User, user_id).password_hash, settings)
+            assert not verify_password(PASSWORD, db.get(User, user_id).password_hash, settings)
+            assert (
+                db.scalar(
+                    select(func.count())
+                    .select_from(AuthSession)
+                    .where(AuthSession.user_id == user_id, AuthSession.revoked_at.is_(None))
+                )
+                == 0
+            )
+            assert (
+                db.scalar(
+                    select(func.count())
+                    .select_from(RefreshToken)
+                    .join(AuthSession, RefreshToken.session_id == AuthSession.id)
+                    .where(AuthSession.user_id == user_id, RefreshToken.consumed_at.is_(None))
+                )
+                == 0
+            )
+            assert (
+                db.scalar(
+                    select(func.count())
+                    .select_from(AuthAuditEvent)
+                    .where(
+                        AuthAuditEvent.user_id == user_id,
+                        AuthAuditEvent.event_type == "admin.password_rotated",
+                    )
+                )
+                == 1
+            )
+        prior = [initial]
+        if first == "auth":
+            prior.append(auth_result)
+        for credentials in prior:
+            assert (
+                client.get(
+                    "/api/v1/auth/me", headers=headers({"access_token": credentials.access_token})
+                ).status_code
+                == 401
+            )
+            with Session(pg_engine) as db, pytest.raises(DomainError):
+                refresh_session(db, credentials.refresh_token, credentials.csrf_token, settings)
+        with Session(pg_engine) as db:
+            assert service_login(
+                db, LoginRequest(email=email, password=replacement), settings
+            ).access_token
+        print(f"CASE er05 ordering={operation}-{first} iteration={iteration + 1} blocked=1")
+
+
+@pytest.mark.parametrize("failure", ["after_revocation", "audit_database_error"])
+def test_rotation_rollback_and_other_admin_isolation(
+    security_client, pg_engine, monkeypatch, failure
+):
+    from sqlalchemy.exc import DBAPIError
+
+    from app.auth.schemas import LoginRequest
+    from app.auth.service import login as service_login
+    from app.auth.service import refresh_session
+    from app.core.errors import DomainError
+
+    client, settings = security_client
+    email, user_id = user_with_role(pg_engine, "admin")
+    other_email, other_id = user_with_role(pg_engine, "admin")
+    with Session(pg_engine) as db:
+        original = service_login(db, LoginRequest(email=email, password=PASSWORD), settings)
+    with Session(pg_engine) as db:
+        other = service_login(db, LoginRequest(email=other_email, password=PASSWORD), settings)
+    with Session(pg_engine) as db:
+        other_user = db.get(User, other_id)
+        other_before = (
+            other_user.email,
+            other_user.password_hash,
+            other_user.role,
+            other_user.status,
+        )
+    replacement = "Different Valid Password 456!"
+    monkeypatch.setattr(create_admin, "get_settings", lambda: settings)
+    monkeypatch.setattr(create_admin, "get_engine", lambda url: pg_engine)
+    monkeypatch.setattr(create_admin.getpass, "getpass", lambda prompt: replacement)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["create_admin.py", "--email", email, "--confirm-admin", "--rotate-existing-password"],
+    )
+    original_audit = create_admin.audit
+
+    def fail_insert(conn, cursor, statement, parameters, context, executemany):
+        if statement.lstrip().upper().startswith("INSERT INTO AUTH_AUDIT_EVENTS"):
+            cursor.execute("SELECT 1 / 0")
+
+    def fail_audit(db, *args, **kwargs):
+        db.flush()
+        if failure == "audit_database_error":
+            original_audit(db, *args, **kwargs)
+            db.flush()
+        raise RuntimeError("synthetic rollback")
+
+    monkeypatch.setattr(create_admin, "audit", fail_audit)
+    if failure == "audit_database_error":
+        event.listen(pg_engine, "before_cursor_execute", fail_insert)
+    try:
+        with pytest.raises((RuntimeError, DBAPIError)):
+            create_admin.main()
+    finally:
+        if failure == "audit_database_error":
+            event.remove(pg_engine, "before_cursor_execute", fail_insert)
+    with Session(pg_engine) as db:
+        user = db.get(User, user_id)
+        assert verify_password(PASSWORD, user.password_hash, settings)
+        assert not verify_password(replacement, user.password_hash, settings)
+        assert (
+            db.scalar(
+                select(func.count())
+                .select_from(AuthSession)
+                .where(AuthSession.user_id == user_id, AuthSession.revoked_at.is_not(None))
+            )
+            == 0
+        )
+        assert (
+            db.scalar(
+                select(func.count())
+                .select_from(RefreshToken)
+                .join(AuthSession, RefreshToken.session_id == AuthSession.id)
+                .where(AuthSession.user_id == user_id, RefreshToken.consumed_at.is_not(None))
+            )
+            == 0
+        )
+        assert (
+            db.scalar(
+                select(func.count())
+                .select_from(AuthAuditEvent)
+                .where(
+                    AuthAuditEvent.user_id == user_id,
+                    AuthAuditEvent.event_type == "admin.password_rotated",
+                )
+            )
+            == 0
+        )
+    with Session(pg_engine) as db:
+        assert service_login(
+            db, LoginRequest(email=email, password=PASSWORD), settings
+        ).access_token
+    with Session(pg_engine) as db, pytest.raises(DomainError):
+        service_login(db, LoginRequest(email=email, password=replacement), settings)
+    monkeypatch.setattr(create_admin, "audit", original_audit)
+    create_admin.main()
+    with Session(pg_engine) as db:
+        other_user = db.get(User, other_id)
+        assert (
+            other_user.email,
+            other_user.password_hash,
+            other_user.role,
+            other_user.status,
+        ) == other_before
+        assert (
+            db.scalar(
+                select(func.count())
+                .select_from(AuthAuditEvent)
+                .where(
+                    AuthAuditEvent.user_id == user_id,
+                    AuthAuditEvent.event_type == "admin.password_rotated",
+                )
+            )
+            == 1
+        )
+        audit_row = db.scalar(
+            select(AuthAuditEvent).where(
+                AuthAuditEvent.user_id == user_id,
+                AuthAuditEvent.event_type == "admin.password_rotated",
+            )
+        )
+        assert audit_row.session_id is None and audit_row.subject_hash is None
+        assert audit_row.event_type == "admin.password_rotated" and audit_row.user_id == user_id
+        assert (
+            db.scalar(
+                select(func.count())
+                .select_from(AuthSession)
+                .where(AuthSession.user_id == other_id, AuthSession.revoked_at.is_not(None))
+            )
+            == 0
+        )
+    assert (
+        client.get(
+            "/api/v1/auth/me", headers=headers({"access_token": other.access_token})
+        ).status_code
+        == 200
+    )
+    with Session(pg_engine) as db:
+        renewed = refresh_session(db, other.refresh_token, other.csrf_token, settings)
+        assert renewed.access_token
+    with Session(pg_engine) as db:
+        with pytest.raises(DomainError):
+            refresh_session(db, original.refresh_token, original.csrf_token, settings)
+
+
+@pytest.mark.parametrize("iteration", range(5))
+def test_er05_lock_timeout_and_connection_reuse(security_client, pg_engine, iteration):
+    from sqlalchemy.exc import DBAPIError
+
+    from app.auth.schemas import LoginRequest
+    from app.auth.service import login as service_login
+
+    _, settings = security_client
+    email, user_id = user_with_role(pg_engine, "admin")
+    with Session(pg_engine) as db:
+        service_login(db, LoginRequest(email=email, password=PASSWORD), settings)
+    started = threading.Event()
+    result = {}
+
+    def contender():
+        with pg_engine.connect() as conn:
+            transaction = conn.begin()
+            try:
+                conn.execute(text("SET LOCAL lock_timeout='2s'"))
+                conn.execute(text("SET LOCAL statement_timeout='5s'"))
+                result["pid"] = conn.scalar(text("SELECT pg_backend_pid()"))
+                started.set()
+                conn.execute(select(User.id).where(User.id == user_id).with_for_update())
+            except DBAPIError as exc:
+                result["sqlstate"] = exc.orig.sqlstate
+            finally:
+                transaction.rollback()
+            result["reused"] = conn.scalar(text("SELECT 1")) == 1
+            result["settings"] = tuple(conn.execute(text("SHOW lock_timeout")).one()) + tuple(
+                conn.execute(text("SHOW statement_timeout")).one()
+            )
+
+    with pg_engine.connect() as holder:
+        tx = holder.begin()
+        defaults = (
+            holder.scalar(text("SHOW lock_timeout")),
+            holder.scalar(text("SHOW statement_timeout")),
+        )
+        holder_pid = holder.scalar(text("SELECT pg_backend_pid()"))
+        holder.execute(select(User.id).where(User.id == user_id).with_for_update())
+        thread = threading.Thread(target=contender)
+        thread.start()
+        try:
+            assert started.wait(5)
+            deadline = time.monotonic() + 1.5
+            with pg_engine.connect() as monitor:
+                while time.monotonic() < deadline:
+                    if monitor.scalar(
+                        text("SELECT :a = ANY(pg_blocking_pids(:b))"),
+                        {"a": holder_pid, "b": result["pid"]},
+                    ):
+                        break
+                    threading.Event().wait(0.01)
+                else:
+                    pytest.fail("timeout contender did not block")
+            thread.join(5)
+            assert not thread.is_alive()
+            assert result["sqlstate"] == "55P03" and result["reused"]
+            assert result["settings"] == defaults
+        finally:
+            tx.rollback()
+            thread.join(6)
+    with Session(pg_engine) as db:
+        assert verify_password(PASSWORD, db.get(User, user_id).password_hash, settings)
+        assert (
+            db.scalar(
+                select(func.count())
+                .select_from(AuthSession)
+                .where(AuthSession.user_id == user_id, AuthSession.revoked_at.is_not(None))
+            )
+            == 0
+        )
+        assert (
+            db.scalar(
+                select(func.count())
+                .select_from(RefreshToken)
+                .join(AuthSession, RefreshToken.session_id == AuthSession.id)
+                .where(AuthSession.user_id == user_id, RefreshToken.consumed_at.is_not(None))
+            )
+            == 0
+        )
+        assert (
+            db.scalar(
+                select(func.count())
+                .select_from(AuthAuditEvent)
+                .where(
+                    AuthAuditEvent.user_id == user_id,
+                    AuthAuditEvent.event_type == "admin.password_rotated",
+                )
+            )
+            == 0
+        )
+    with Session(pg_engine) as db:
+        assert service_login(
+            db, LoginRequest(email=email, password=PASSWORD), settings
+        ).access_token
+    print(f"CASE er05 timeout iteration={iteration + 1} sqlstate=55P03 blocked=1 reused=1")
+
+
+@pytest.mark.parametrize("iteration", range(5))
+def test_er05_controlled_deadlock_recovery(security_client, pg_engine, iteration):
+    from sqlalchemy.exc import DBAPIError
+
+    from app.auth.schemas import LoginRequest
+    from app.auth.service import login as service_login
+
+    _, settings = security_client
+    email, user_id = user_with_role(pg_engine, "admin")
+    with Session(pg_engine) as db:
+        service_login(db, LoginRequest(email=email, password=PASSWORD), settings)
+    with Session(pg_engine) as db:
+        session_id = db.scalar(select(AuthSession.id).where(AuthSession.user_id == user_id))
+    ready = [threading.Event(), threading.Event()]
+    release = threading.Event()
+    outcomes, pids, reused = {}, {}, {}
+    with pg_engine.connect() as check:
+        before_user = tuple(check.execute(select(User.__table__).where(User.id == user_id)).one())
+        before_session = tuple(
+            check.execute(select(AuthSession.__table__).where(AuthSession.id == session_id)).one()
+        )
+        before_tokens = check.execute(
+            select(RefreshToken.__table__).where(RefreshToken.session_id == session_id)
+        ).all()
+
+    def run(label):
+        with pg_engine.connect() as conn:
+            tx = conn.begin()
+            try:
+                conn.execute(text("SET LOCAL statement_timeout='8s'"))
+                pids[label] = conn.scalar(text("SELECT pg_backend_pid()"))
+                first = (
+                    select(User.id).where(User.id == user_id)
+                    if label == 0
+                    else select(AuthSession.id).where(AuthSession.id == session_id)
+                )
+                second = (
+                    select(AuthSession.id).where(AuthSession.id == session_id)
+                    if label == 0
+                    else select(User.id).where(User.id == user_id)
+                )
+                conn.execute(first.with_for_update())
+                ready[label].set()
+                if not release.wait(5):
+                    raise TimeoutError("deadlock barrier")
+                conn.execute(second.with_for_update())
+                tx.commit()
+                outcomes[label] = "committed"
+            except DBAPIError as exc:
+                outcomes[label] = exc.orig.sqlstate
+                tx.rollback()
+            finally:
+                if tx.is_active:
+                    tx.rollback()
+            reused[label] = conn.scalar(text("SELECT 1")) == 1
+
+    threads = [threading.Thread(target=run, args=(i,)) for i in range(2)]
+    for thread in threads:
+        thread.start()
+    try:
+        assert all(signal.wait(5) for signal in ready)
+        release.set()
+        with pg_engine.connect() as monitor:
+            deadline = time.monotonic() + 4
+            while time.monotonic() < deadline:
+                cycle = monitor.scalar(
+                    text(
+                        "SELECT :a = ANY(pg_blocking_pids(:b)) AND :b = ANY(pg_blocking_pids(:a))"
+                    ),
+                    {"a": pids[0], "b": pids[1]},
+                )
+                if cycle:
+                    break
+                threading.Event().wait(0.01)
+            else:
+                pytest.fail("wait cycle not observed")
+    finally:
+        release.set()
+        for thread in threads:
+            thread.join(12)
+    assert all(not thread.is_alive() for thread in threads)
+    assert sorted(outcomes.values()) == ["40P01", "committed"]
+    assert reused == {0: True, 1: True}
+    with pg_engine.connect() as check:
+        assert (
+            tuple(check.execute(select(User.__table__).where(User.id == user_id)).one())
+            == before_user
+        )
+        assert (
+            tuple(
+                check.execute(
+                    select(AuthSession.__table__).where(AuthSession.id == session_id)
+                ).one()
+            )
+            == before_session
+        )
+        assert (
+            check.execute(
+                select(RefreshToken.__table__).where(RefreshToken.session_id == session_id)
+            ).all()
+            == before_tokens
+        )
+    with Session(pg_engine) as db:
+        assert db.get(AuthSession, session_id).revoked_at is None
+        assert (
+            db.scalar(
+                select(func.count())
+                .select_from(AuthAuditEvent)
+                .where(
+                    AuthAuditEvent.user_id == user_id,
+                    AuthAuditEvent.event_type == "admin.password_rotated",
+                )
+            )
+            == 0
+        )
+    print(f"CASE er05 deadlock iteration={iteration + 1} sqlstate=40P01 cycle=1 reusable=1")
+
+
+@pytest.mark.parametrize("iteration", range(5))
+def test_er05_complete_unrelated_user_snapshot(security_client, pg_engine, monkeypatch, iteration):
+    from app.auth.schemas import LoginRequest
+    from app.auth.service import login as service_login
+    from app.auth.service import refresh_session
+    from app.core.errors import DomainError
+
+    client, settings = security_client
+    email, target_id = user_with_role(pg_engine, "admin")
+    other_email, other_id = user_with_role(pg_engine, "admin")
+    with Session(pg_engine) as db:
+        target = service_login(db, LoginRequest(email=email, password=PASSWORD), settings)
+    with Session(pg_engine) as db:
+        other = service_login(db, LoginRequest(email=other_email, password=PASSWORD), settings)
+
+    def snapshot():
+        with pg_engine.connect() as conn:
+            users = conn.execute(select(User.__table__).where(User.id == other_id)).all()
+            sessions = conn.execute(
+                select(AuthSession.__table__)
+                .where(AuthSession.user_id == other_id)
+                .order_by(AuthSession.id)
+            ).all()
+            tokens = conn.execute(
+                select(RefreshToken.__table__)
+                .join(AuthSession, RefreshToken.session_id == AuthSession.id)
+                .where(AuthSession.user_id == other_id)
+                .order_by(RefreshToken.id)
+            ).all()
+            return tuple(tuple(tuple(row) for row in group) for group in (users, sessions, tokens))
+
+    before = snapshot()
+    monkeypatch.setattr(create_admin, "get_settings", lambda: settings)
+    monkeypatch.setattr(create_admin, "get_engine", lambda url: pg_engine)
+    monkeypatch.setattr(
+        create_admin.getpass, "getpass", lambda prompt: "Different Valid Password 456!"
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["create_admin.py", "--email", email, "--confirm-admin", "--rotate-existing-password"],
+    )
+    create_admin.main()
+    after = snapshot()
+    assert before == after
+    assert (
+        client.get(
+            "/api/v1/auth/me", headers=headers({"access_token": other.access_token})
+        ).status_code
+        == 200
+    )
+    assert (
+        client.get(
+            "/api/v1/auth/me", headers=headers({"access_token": target.access_token})
+        ).status_code
+        == 401
+    )
+    with Session(pg_engine) as db:
+        assert refresh_session(db, other.refresh_token, other.csrf_token, settings).access_token
+    with Session(pg_engine) as db, pytest.raises(DomainError):
+        refresh_session(db, target.refresh_token, target.csrf_token, settings)
+    print(
+        f"CASE er05 isolation iteration={iteration + 1} "
+        f"users={len(before[0])} sessions={len(before[1])} tokens={len(before[2])} "
+        f"columns={len(User.__table__.columns)}/{len(AuthSession.__table__.columns)}/"
+        f"{len(RefreshToken.__table__.columns)} equal=1"
+    )

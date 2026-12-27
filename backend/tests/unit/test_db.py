@@ -8,10 +8,11 @@ from sqlalchemy.exc import OperationalError
 
 import app.db.session as session_module
 import app.models  # noqa: F401
+import app.native_intelligence.models  # noqa: F401
 from app.db.base import Base
 
 
-def test_all_foundational_tables_are_registered() -> None:
+def test_all_application_tables_are_registered() -> None:
     assert set(Base.metadata.tables) == {
         "accounts",
         "transactions",
@@ -26,7 +27,24 @@ def test_all_foundational_tables_are_registered() -> None:
         "auth_refresh_tokens",
         "auth_audit_events",
         "event_inbox",
+        "feature_event_quarantine",
         "event_replay_requests",
+        "native_intelligence_state",
+        "native_intelligence_cursor_v2",
+        "native_account_history_v2",
+        "native_intelligence_events",
+        "native_risk_observations",
+        "native_intelligence_quarantine",
+        "native_investigations",
+        "native_investigation_feedback",
+        "native_archive_manifests",
+        "native_archive_receipts",
+        "native_archive_records",
+        "native_reconciliation_requests",
+        "native_outbox_scan_checkpoint",
+        "feature_projection_control",
+        "feature_projection_writers",
+        "feature_projection_transition_owner",
     }
     assert "balance" not in Base.metadata.tables["accounts"].columns
 

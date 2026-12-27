@@ -4,12 +4,21 @@ from uuid import uuid4
 
 import pytest
 from fastapi import Response
+from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from app.auth.routes import _set_refresh_cookie
 from app.auth.security import decode_access_token, hash_password, make_access_token, verify_password
 from app.core.config import Settings
 from app.core.errors import DomainError
+from app.main import app
+
+
+def test_api_responses_prevent_sensitive_browser_caching() -> None:
+    client = TestClient(app)
+    for path in ("/api/v1/health/live", "/api/v1/no-such-route"):
+        response = client.get(path)
+        assert response.headers["cache-control"] == "no-store"
 
 
 def test_argon2id_password_hash_and_verification() -> None:
