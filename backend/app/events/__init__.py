@@ -1,1 +1,1 @@
-"""Future outbox dispatch and event consumer services."""
+"""Transactional outbox dispatch, event envelopes and consumer integration."""
