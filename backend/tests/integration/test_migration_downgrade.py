@@ -7,6 +7,7 @@ from uuid import uuid4
 import pytest
 from alembic import command
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError
@@ -69,13 +70,41 @@ def test_downgrade_guard_preserves_new_states_and_allows_clean_cycle(
     if not url:
         pytest.skip("FINGUARD_MIGRATION_TEST_DATABASE_URL is not configured")
     parsed = make_url(url)
-    if parsed.drivername != "postgresql+psycopg" or parsed.database != "finguard_migration_test":
-        pytest.fail("Use only the dedicated finguard_migration_test PostgreSQL database")
+    if (
+        parsed.drivername != "postgresql+psycopg"
+        or parsed.host != "127.0.0.1"
+        or parsed.port != 55461
+        or parsed.username != "fg_test_owner"
+        or parsed.database != "finguard_migration_test"
+        or parsed.query
+        or any(os.getenv(k) for k in ("PGHOSTADDR", "PGSERVICE", "PGSERVICEFILE", "PGOPTIONS"))
+    ):
+        pytest.fail("Use the verified dedicated isolated migration database")
     monkeypatch.setenv("DATABASE_URL", url)
     engine = create_engine(url, hide_parameters=True, connect_args={"connect_timeout": 3})
     config = _alembic_config()
     try:
         with engine.connect() as connection:
+            identity = connection.execute(
+                text(
+                    "SELECT current_database(), current_user, host(inet_server_addr()), "
+                    "inet_server_port(), current_setting('listen_addresses'), "
+                    "current_setting('data_directory'), "
+                    "(SELECT system_identifier::text FROM pg_control_system())"
+                )
+            ).one()
+            expected_dir = (
+                REPO_ROOT
+                / "artifacts/fraud-improvement/experiment-010B"
+                / "replay-provenance-prototype-04u02b/disposable-pg-data"
+            ).resolve()
+            if (
+                tuple(identity[:5])
+                != ("finguard_migration_test", "fg_test_owner", "127.0.0.1", 55461, "127.0.0.1")
+                or Path(identity[5]).resolve() != expected_dir
+                or identity[6] != "7722593084181218144"
+            ):
+                pytest.fail("Unexpected isolated migration cluster identity")
             version = int(connection.scalar(text("SHOW server_version_num")))
             if not 160000 <= version < 170000:
                 pytest.fail("Migration test requires PostgreSQL 16")
@@ -98,7 +127,7 @@ def test_downgrade_guard_preserves_new_states_and_allows_clean_cycle(
                     pytest.fail("Migration test database must have no application rows")
 
         engine.dispose()
-        _run_migration(config, "upgrade", "head")
+        _run_migration(config, "upgrade", "be2905957c4e")
         assert _revision(engine) == "be2905957c4e"
         assert EXPECTED_TABLES <= _tables(engine)
 
@@ -220,8 +249,13 @@ def test_downgrade_guard_preserves_new_states_and_allows_clean_cycle(
         _run_migration(config, "downgrade", "base")
         assert not (EXPECTED_TABLES & _tables(engine))
         engine.dispose()
-        _run_migration(config, "upgrade", "head")
+        _run_migration(config, "upgrade", "be2905957c4e")
         assert _revision(engine) == "be2905957c4e"
     finally:
         engine.dispose()
         get_settings.cache_clear()
+
+
+def test_repository_migration_graph_has_current_head():
+    """The historical downgrade scenario is pinned; graph qualification is separate."""
+    assert ScriptDirectory.from_config(_alembic_config()).get_heads() == ["010b04pc03"]
