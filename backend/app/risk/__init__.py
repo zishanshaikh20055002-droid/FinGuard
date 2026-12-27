@@ -1,1 +1,1 @@
-"""Future risk decision services."""
+"""Risk provider interfaces and transaction decision implementations."""

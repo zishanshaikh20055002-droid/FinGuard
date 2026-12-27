@@ -65,7 +65,7 @@ def list_all(
     session: DbSession,
     user: CurrentUser,
     limit: int = Query(default=50, ge=1, le=100),
-    offset: int = Query(default=0, ge=0),
+    offset: int = Query(default=0, ge=0, le=2_147_483_647),
 ) -> dict:
     if user.role == "customer":
         require_permission_for(user, "transaction:own:read")

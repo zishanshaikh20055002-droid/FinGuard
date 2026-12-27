@@ -19,7 +19,7 @@ class TransactionCreate(BaseModel):
 
     source_account_id: UUID
     destination_account_id: UUID
-    amount_minor: int = Field(gt=0, strict=True)
+    amount_minor: int = Field(gt=0, le=2**63 - 1, strict=True)
     currency: Currency
     memo: str | None = Field(default=None, max_length=255)
 

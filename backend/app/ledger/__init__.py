@@ -1,1 +1,1 @@
-"""Future ledger posting services."""
+"""Journal posting, reversals and balance calculations."""
