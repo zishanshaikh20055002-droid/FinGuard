@@ -1,0 +1,26 @@
+{
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc --noEmit && node build.mjs",
+    "dev": "node build.mjs --watch",
+    "test": "node --test test.mjs",
+    "e2e": "node browser.mjs output/playwright"
+  },
+  "dependencies": {
+    "@fontsource-variable/inter": "^5.2.5",
+    "json-bigint": "^1.0.0",
+    "lucide-react": "^0.577.0",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0"
+  },
+  "devDependencies": {
+    "@types/json-bigint": "^1",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "esbuild-wasm": "^0.28.2",
+    "playwright": "^1.58.0",
+    "prettier": "^3.7.0",
+    "typescript": "^5.9.3"
+  }
+}
