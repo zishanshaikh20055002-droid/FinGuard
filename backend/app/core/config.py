@@ -3,6 +3,7 @@
 from functools import lru_cache
 from secrets import token_urlsafe
 from typing import Literal
+from urllib.parse import urlsplit
 
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -40,6 +41,13 @@ class Settings(BaseSettings):
     )
     kafka_topic: str = Field(default="finguard.events", validation_alias="FINGUARD_KAFKA_TOPIC")
     redis_url: str | None = Field(default=None, repr=False, validation_alias="FINGUARD_REDIS_URL")
+    redis_writer_url: str | None = Field(
+        default=None, repr=False, validation_alias="FINGUARD_REDIS_WRITER_URL"
+    )
+    redis_provisioning_url: str | None = Field(
+        default=None, repr=False, validation_alias="FINGUARD_REDIS_PROVISIONING_URL"
+    )
+    projection_authoritative_mode: bool = False
     feature_freshness_seconds: int = Field(
         default=120, ge=1, le=86400, validation_alias="FINGUARD_FEATURE_FRESHNESS_SECONDS"
     )
@@ -53,6 +61,37 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_database_url(self) -> "Settings":
+        urls = (self.redis_url, self.redis_writer_url, self.redis_provisioning_url)
+        if any(urls):
+            if not all(urls):
+                raise ValueError("all three authenticated Redis identities are required")
+            try:
+                parsed = [urlsplit(url) for url in urls]
+                endpoints = [
+                    (url.scheme, url.hostname, url.port or 6379, url.path or "/0") for url in parsed
+                ]
+                if (
+                    any(
+                        url.scheme not in ("redis", "rediss")
+                        or not url.hostname
+                        or not url.username
+                        or not url.password
+                        or url.username == "default"
+                        for url in parsed
+                    )
+                    or [url.username for url in parsed]
+                    != ["finguard_reader", "finguard_writer", "finguard_provisioner"]
+                    or len({url.password for url in parsed}) != 3
+                    or len(set(endpoints)) != 1
+                    or any(url.query or url.fragment for url in parsed)
+                ):
+                    raise ValueError
+            except (ValueError, TypeError):
+                raise ValueError(
+                    "distinct authenticated Redis identities on one endpoint required"
+                ) from None
+        if self.projection_authoritative_mode or self.feature_projection_version != "v1":
+            raise ValueError("only the fixed v1 feature projection is supported")
         if self.app_env == "production" and not self.database_url:
             raise ValueError("DATABASE_URL is required in production")
         if self.database_url and not self.database_url.startswith("postgresql+psycopg://"):

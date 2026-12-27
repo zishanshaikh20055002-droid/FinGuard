@@ -2,6 +2,10 @@
 .env.*
 !.env.example
 infra/secrets/
+data/raw/
+data/interim/
+data/processed/
+artifacts/fraud-baseline/
 .venv/
 __pycache__/
 *.py[cod]
@@ -16,3 +20,16 @@ dist/
 .idea/
 .vscode/
 *.log
+
+# Local evidence, private research and generated secrets
+artifacts/
+research/
+frontend/research.json
+frontend/research.py
+node_modules/
+*.rdb
+*.aof
+*.dump
+*.pem
+*.key
+redis-users.acl
