@@ -2,9 +2,10 @@
 
 import argparse
 import json
+import re
 from uuid import uuid4
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
@@ -12,6 +13,7 @@ from app.db.session import get_engine
 from app.events.outbox import record_event
 from app.ledger.posting import post_transfer
 from app.models import Account, Transaction, TransactionStatusHistory, User
+from app.native_intelligence.disposable_guard import validate_test_url, verify_test_connection
 from app.transactions.idempotency import StoredResponse, claim, fingerprint, store_response
 
 DEMO_KEY = "demo-opening-inr-v1"
@@ -19,12 +21,48 @@ REFERENCES = ("DEMO-SETTLEMENT-INR", "DEMO-CUSTOMER-A-INR", "DEMO-CUSTOMER-B-INR
 OPENING_AMOUNTS = (200_000, 100_000)
 
 
+def _seed_schema(session: Session) -> str:
+    """Reject an unsupported target before acquiring a connection."""
+    url = session.get_bind().url
+    validate_test_url(url.set(query={}).render_as_string(hide_password=False), require_schema=False)
+    options = url.query.get("options")
+    if set(url.query) != {"options"} or not isinstance(options, str):
+        raise RuntimeError("verified disposable demo schema required")
+    match = re.fullmatch(
+        r"-csearch_path=(finguard_04m_[0-9a-f]{12}|finguard_04t_head_[0-9a-f]{10})",
+        options,
+    )
+    if match is None:
+        raise RuntimeError("verified disposable demo schema required")
+    return match.group(1)
+
+
+def _verify_seed_connection(connection, schema: str) -> None:
+    """Verify the connected identity and schema ownership inside the seed transaction."""
+    verify_test_connection(connection)
+    if connection.scalar(text("select current_schema()")) != schema:
+        raise RuntimeError("unexpected disposable demo schema")
+    owner = connection.scalar(
+        text("select pg_get_userbyid(nspowner) from pg_namespace where nspname = :schema"),
+        {"schema": schema},
+    )
+    if owner != "fg_test_owner":
+        raise RuntimeError("unexpected disposable demo schema owner")
+    if (
+        connection.scalar(text("select rolsuper from pg_roles where rolname = current_user"))
+        is not False
+    ):
+        raise RuntimeError("disposable demo role must not be superuser")
+
+
 def seed(
     session: Session, settings: Settings, customer_emails: tuple[str, str] | None = None
 ) -> dict:
     if settings.app_env != "development":
         raise RuntimeError("demo seeding is disabled outside development")
+    schema = _seed_schema(session)
     with session.begin():
+        _verify_seed_connection(session.connection(), schema)
         references = REFERENCES
         demo_key = DEMO_KEY
         owner_ids = (None, None)

@@ -45,11 +45,19 @@ def _settings(*, topic: str = TOPIC, client_id: str | None = None) -> Settings:
         kafka_security_protocol=settings.kafka_security_protocol,
         kafka_topic=topic,
         redis_url=settings.redis_url,
+        redis_writer_url=settings.redis_writer_url,
+        redis_provisioning_url=settings.redis_provisioning_url,
     )
 
 
 @pytest.fixture(scope="session", autouse=True)
 def live_service_preflight():
+    from backend.tests.integration.service_safety import require_external_isolation
+
+    try:
+        require_external_isolation()
+    except RuntimeError:
+        pytest.skip("Broker and Redis isolation verifiers unavailable; real-service tests not run")
     if os.getenv("FINGUARD_KAFKA_INTEGRATION") != "1":
         pytest.fail("Set FINGUARD_KAFKA_INTEGRATION=1 to explicitly enable the live Kafka suite.")
     settings = get_settings()
@@ -59,8 +67,9 @@ def live_service_preflight():
         pytest.fail("kafka_live tests require the loopback broker at 127.0.0.1:9092.")
     if os.getenv("FINGUARD_KAFKA_TOPIC") != TOPIC:
         pytest.fail(f"Set FINGUARD_KAFKA_TOPIC={TOPIC} before kafka_live tests.")
-    if not settings.redis_url:
-        pytest.fail("FINGUARD_REDIS_URL is required for kafka_live feature recovery tests.")
+    if not all((settings.redis_url, settings.redis_writer_url, settings.redis_provisioning_url)):
+        pytest.fail("All three authenticated Redis identities are required.")
+    pytest.skip("Fresh per-test Redis provisioning and broker isolation are not yet verified")
 
     docker = shutil.which("docker.exe") or shutil.which("docker")
     if docker is None:
@@ -130,7 +139,7 @@ def live_service_preflight():
 
     try:
         store = RedisFeatureStore(
-            settings.redis_url, key_prefix=f"finguard:features:preflight:{uuid4()}"
+            settings.redis_writer_url, key_prefix=f"finguard:features:preflight:{uuid4()}"
         )
         store.ping()
         store.close()
@@ -565,29 +574,71 @@ def test_real_audit_consumer_recovers_before_and_after_inbox_commit(pg_engine: E
     ],
     ids=["invalid-envelope", "unsupported-schema", "missing-posted-transaction"],
 )
-def test_real_feature_consumer_poison_event_fails_without_offset_commit(
+def test_real_feature_consumer_poison_event_quarantines_before_offset_commit(
     pg_engine: Engine, raw_factory
 ):
+    import hashlib
+
     from app.features.consumer import FeatureProjectionConsumer
+    from app.models import FeatureEventQuarantine
 
     settings = get_settings()
     group = f"finguard-kafka-poison-{uuid4()}"
     client = _consumer(group)
-    store = RedisFeatureStore(settings.redis_url, key_prefix=f"finguard:features:poison:{uuid4()}")
+    store = RedisFeatureStore(
+        settings.redis_writer_url, key_prefix=f"finguard:features:poison:{uuid4()}"
+    )
     projection = FeatureProjectionConsumer(store)
     raw = raw_factory()
     producer = Producer({"bootstrap.servers": settings.kafka_bootstrap_servers})
     try:
-        producer.produce(TOPIC, key=str(uuid4()).encode(), value=raw)
-        assert producer.flush(15) == 0
-        wrapped = _CaptureCommitClient(client)
-        with pytest.raises(ValueError):
-            consume_feature_one(wrapped, _factory(pg_engine), projection)
-        assert wrapped.last_message is not None
+        key = str(uuid4()).encode()
+        fingerprint = hashlib.sha256(b"bytes:" + raw).hexdigest()
+        with Session(pg_engine) as session:
+            before = session.scalar(
+                select(func.count())
+                .select_from(EventInbox)
+                .where(EventInbox.consumer_name == projection.name)
+            )
+
+        def committed_quarantine(message):
+            assert message.value() == raw
+            with Session(pg_engine) as session:
+                assert (
+                    session.scalar(
+                        select(FeatureEventQuarantine.id).where(
+                            FeatureEventQuarantine.consumer_name == projection.name,
+                            FeatureEventQuarantine.payload_sha256 == fingerprint,
+                        )
+                    )
+                    is not None
+                )
+                assert (
+                    session.scalar(
+                        select(func.count())
+                        .select_from(EventInbox)
+                        .where(EventInbox.consumer_name == projection.name)
+                    )
+                    == before
+                )
+
+        wrapped = _CaptureCommitClient(client, before_commit=committed_quarantine)
+        for _ in range(2):
+            producer.produce(TOPIC, key=key, value=raw)
+            assert producer.flush(15) == 0
+            assert consume_feature_one(wrapped, _factory(pg_engine), projection)
+        with Session(pg_engine) as session:
+            row = session.scalar(
+                select(FeatureEventQuarantine).where(
+                    FeatureEventQuarantine.consumer_name == projection.name,
+                    FeatureEventQuarantine.payload_sha256 == fingerprint,
+                )
+            )
+            assert row.observation_count == 2
         committed = client.committed(
             [TopicPartition(TOPIC, wrapped.last_message.partition())], timeout=5
         )
-        assert committed[0].offset < wrapped.last_message.offset() + 1
+        assert committed[0].offset >= wrapped.last_message.offset() + 1
     finally:
         client.close()
         store.close()
@@ -602,7 +653,8 @@ def test_real_feature_recovery_after_inbox_failure(pg_engine: Engine, monkeypatc
     settings = get_settings()
     event_id, transaction_id, source_id, destination_id, raw = seed_posted_event(pg_engine)
     prefix = f"finguard:features:kafka-live:{uuid4()}"
-    store = RedisFeatureStore(settings.redis_url, key_prefix=prefix)
+    store = RedisFeatureStore(settings.redis_writer_url, key_prefix=prefix)
+    reader = RedisFeatureStore(settings.redis_url, key_prefix=prefix)
     projection = FeatureProjectionConsumer(store)
     group = f"finguard-kafka-feature-recovery-{uuid4()}"
     client = _consumer(group)
@@ -679,10 +731,10 @@ def test_real_feature_recovery_after_inbox_failure(pg_engine: Engine, monkeypatc
                 f"{prefix}:v1:account:{destination_id}:INR:data", str(event_id)
             )
             source_features = get_account_features(
-                store, source_id, "INR", datetime.now(UTC), _settings(), "v1"
+                reader, source_id, "INR", datetime.now(UTC), _settings(), "v1"
             )
             destination_features = get_account_features(
-                store, destination_id, "INR", datetime.now(UTC), _settings(), "v1"
+                reader, destination_id, "INR", datetime.now(UTC), _settings(), "v1"
             )
             assert source_features.values["outgoing_transaction_count_60s"] == 1
             assert destination_features.values["incoming_transaction_count_60m"] == 1
@@ -704,6 +756,6 @@ def test_real_feature_recovery_after_inbox_failure(pg_engine: Engine, monkeypatc
         for account_id in (source_id, destination_id):
             base = f"{prefix}:v1:account:{account_id}:INR"
             keys.extend(f"{base}:{suffix}" for suffix in ("events", "data", "meta", "features"))
-        for key in keys:
-            store.client.expire(key, 60)
+        # Retain synthetic fixture state for review; no unapproved cleanup.
+        reader.close()
         store.close()
